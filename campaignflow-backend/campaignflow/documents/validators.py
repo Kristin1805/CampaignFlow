@@ -21,7 +21,10 @@ from campaignflow.documents.constants import (
     MAX_DOCUMENT_TABLE_ROWS,
     MAX_DOCUMENT_TOTAL_ROWS,
 )
-
+from campaignflow.documents.rich_text import (
+    RichTextValidator,
+    RichTextContent,
+)
 from campaignflow.documents.enums import DocumentSectionType, DocumentFieldType
 from campaignflow.documents.placeholders import DocumentPlaceholderRegistry
 
@@ -83,8 +86,13 @@ class DocumentTemplateValidator:
         if value is None:
             return
 
-        if field_type in {DocumentFieldType.TEXT, DocumentFieldType.LONG_TEXT}:
-            cls.validate_string(value, path, allow_blank=True)
+        if field_type == DocumentFieldType.RICH_TEXT:
+            try:
+                RichTextValidator.validate(value)
+            except ValidationError as exc:
+                cls.fail(path, "; ".join(exc.messages))
+
+            return
 
         elif field_type in {
             DocumentFieldType.NUMBER,
@@ -514,3 +522,127 @@ def validate_document_content(*, structure, content):
 
     if total_rows > MAX_DOCUMENT_TOTAL_ROWS:
         raise ValidationError("Document table row limit exceeded.")
+
+class DocumentCompletionValidator:
+
+    @staticmethod
+    def is_empty(value, field_type=None):
+        if field_type == DocumentFieldType.RICH_TEXT:
+            return RichTextContent.is_empty(value)
+
+        if value is None:
+            return True
+
+        if isinstance(value, str):
+            return not value.strip()
+
+        if isinstance(value, (list, dict)):
+            return not value
+
+        return False
+
+    @classmethod
+    def validate(cls, *, structure, content):
+        missing_sections = []
+        missing_fields = []
+        errors = []
+
+        try:
+            validate_document_content(
+                structure=structure,
+                content=content,
+            )
+        except ValidationError as exc:
+            return {
+                "is_valid": False,
+                "is_complete": False,
+                "missing_sections": [],
+                "missing_fields": [],
+                "errors": exc.messages,
+            }
+
+        values = content["sections"]
+
+        for section in structure["sections"]:
+            section_id = section["id"]
+            section_type = section["type"]
+            value = values[section_id]
+            path = f"sections.{section_id}"
+
+            if section_type == DocumentSectionType.HEADING:
+                continue
+
+            if section_type == DocumentSectionType.KEY_VALUE:
+                for field in section["fields"]:
+                    field_id = field["id"]
+
+                    if field.get("required") and cls.is_empty(
+                        value[field_id], field["type"],
+                    ):
+                        missing_fields.append({
+                            "section_id": section_id,
+                            "field_id": field_id,
+                            "path": f"{path}.{field_id}",
+                            "message": "Required field is empty.",
+                        })
+
+                if section.get("required") and all(
+                    cls.is_empty(value[field["id"]], field["type"])
+                    for field in section["fields"]
+                ):
+                    missing_sections.append({
+                        "section_id": section_id,
+                        "path": path,
+                        "message": "Required section is empty.",
+                    })
+
+            elif section_type == DocumentSectionType.TABLE:
+                if section.get("required") and not value:
+                    missing_sections.append({
+                        "section_id": section_id,
+                        "path": path,
+                        "message": "Required table has no rows.",
+                    })
+
+                for row in value:
+                    for column in section["columns"]:
+                        column_id = column["id"]
+
+                        if column.get("required") and cls.is_empty(
+                            row["cells"][column_id], column["type"],
+                        ):
+                            missing_fields.append({
+                                "section_id": section_id,
+                                "field_id": column_id,
+                                "row_id": row["id"],
+                                "path": f"{path}.{row['id']}.{column_id}",
+                                "message": "Required table cell is empty.",
+                            })
+
+            elif section_type == DocumentSectionType.CHECKLIST:
+                if section.get("required"):
+                    for item, checked in value.items():
+                        if not checked:
+                            missing_fields.append({
+                                "section_id": section_id,
+                                "field_id": item,
+                                "path": f"{path}.{item}",
+                                "message": "Required checklist item is unchecked.",
+                            })
+
+            elif section.get("required") and cls.is_empty(
+                value, SECTION_FIELD_TYPES.get(section_type),
+            ):
+                missing_sections.append({
+                    "section_id": section_id,
+                    "path": path,
+                    "message": "Required section is empty.",
+                })
+
+        return {
+            "is_valid": not errors,
+            "is_complete": not missing_sections and not missing_fields and not errors,
+            "missing_sections": missing_sections,
+            "missing_fields": missing_fields,
+            "errors": errors,
+        }

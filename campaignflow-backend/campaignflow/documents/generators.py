@@ -3,7 +3,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework.exceptions import ValidationError
-
+from campaignflow.documents.rich_text import RichTextContent
 from campaignflow.documents.constants import SECTION_FIELD_TYPES
 from campaignflow.documents.enums import DocumentSectionType, DocumentFieldType
 from campaignflow.documents.resolvers import DocumentPlaceholderResolver
@@ -26,10 +26,16 @@ class DocumentGenerator:
 
     @staticmethod
     def is_empty(value):
+        if isinstance(value, dict) and value.get("type") == "doc":
+            return RichTextContent.is_empty(value)
+
         return value is None or value == "" or value == [] or value == {}
 
     @staticmethod
     def get_empty_value(field_type):
+        if field_type == DocumentFieldType.RICH_TEXT:
+            return RichTextContent.empty()
+
         if field_type in {
             DocumentFieldType.TEXT,
             DocumentFieldType.LONG_TEXT,
@@ -40,7 +46,6 @@ class DocumentGenerator:
             return False
 
         return None
-
     def resolve_placeholder(self, *, key):
         if not self.populate_placeholders:
             return None
@@ -74,6 +79,7 @@ class DocumentGenerator:
 
     def generate_field(self, *, definition, path, source=None):
         field_type = definition["type"]
+
         value = deepcopy(
             definition.get("default", self.get_empty_value(field_type)),
         )
@@ -87,9 +93,15 @@ class DocumentGenerator:
         elif source is not None:
             candidate = source.get(definition["id"])
 
+        if field_type == DocumentFieldType.RICH_TEXT:
+            value = RichTextContent.normalize(value)
+
+            if isinstance(candidate, str):
+                candidate = RichTextContent.from_plain_text(candidate)
+
         if not self.is_empty(candidate):
             if self.validate_generated_value(
-                value=candidate, definition=definition, path=path,
+                    value=candidate, definition=definition, path=path,
             ):
                 value = deepcopy(candidate)
 

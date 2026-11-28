@@ -581,3 +581,136 @@ class DocumentGenerationPreviewSerializer(serializers.Serializer):
     warnings = serializers.ListField(
         child=serializers.DictField(),
     )
+
+class DocumentAwareDateTimeField(serializers.DateTimeField):
+
+    def to_internal_value(self, value):
+        if isinstance(value, str):
+            try:
+                parsed = parse_datetime(value)
+            except (ValueError, TypeError):
+                parsed = None
+        else:
+            parsed = value
+
+        if parsed is None or not hasattr(parsed, "tzinfo"):
+            raise serializers.ValidationError("Invalid timestamp.")
+
+        if timezone.is_naive(parsed):
+            raise serializers.ValidationError(
+                "Timestamp must contain a timezone offset.",
+            )
+
+        return super().to_internal_value(value)
+
+
+class DocumentEditingInputSerializer(DocumentStrictSerializer):
+
+    expected_updated_at = DocumentAwareDateTimeField()
+
+    def to_internal_value(self, data):
+        try:
+            encoded = json.dumps(
+                data, ensure_ascii=False, allow_nan=False,
+            ).encode("utf-8")
+        except (TypeError, ValueError, UnicodeError, RecursionError):
+            raise serializers.ValidationError("Invalid JSON payload.")
+
+        if len(encoded) > MAX_DOCUMENT_CONTENT_BYTES:
+            raise serializers.ValidationError(
+                "Document payload exceeds the maximum allowed size.",
+            )
+
+        return super().to_internal_value(data)
+
+
+class DocumentContentUpdateSerializer(DocumentEditingInputSerializer):
+
+    sections = serializers.DictField(
+        child=serializers.JSONField(allow_null=True),
+        allow_empty=False,
+    )
+
+    def validate_sections(self, value):
+        if len(value) > MAX_TEMPLATE_SECTIONS:
+            raise serializers.ValidationError("Too many document sections.")
+
+        return value
+
+
+class DocumentSectionUpdateSerializer(DocumentEditingInputSerializer):
+
+    value = serializers.JSONField(allow_null=True)
+
+
+class DocumentSectionCreateSerializer(DocumentEditingInputSerializer):
+
+    definition = serializers.DictField(allow_empty=False)
+
+    position = serializers.IntegerField(
+        min_value=0,
+        required=False,
+        allow_null=True,
+    )
+
+
+class DocumentSectionDefinitionSerializer(DocumentEditingInputSerializer):
+
+    definition = serializers.DictField(allow_empty=False)
+
+    confirm = serializers.BooleanField(default=False)
+
+
+class DocumentSectionDeleteSerializer(DocumentEditingInputSerializer):
+
+    confirm = serializers.BooleanField(default=False)
+
+
+class DocumentSectionReorderSerializer(DocumentEditingInputSerializer):
+
+    section_ids = serializers.ListField(
+        child=serializers.RegexField(
+            regex=r"^[a-z][a-z0-9_-]{0,99}$",
+        ),
+        allow_empty=True,
+        max_length=MAX_TEMPLATE_SECTIONS,
+    )
+
+    def validate_section_ids(self, value):
+        if len(value) != len(set(value)):
+            raise serializers.ValidationError(
+                "Duplicate section identifiers.",
+            )
+
+        return value
+
+
+class DocumentEditingOutputSerializer(serializers.Serializer):
+
+    document_id = serializers.UUIDField()
+    structure_snapshot = serializers.JSONField()
+    content = serializers.JSONField()
+    updated_at = serializers.DateTimeField()
+    changed = serializers.BooleanField()
+    actions = serializers.DictField()
+
+
+class DocumentValidationOutputSerializer(serializers.Serializer):
+
+    document_id = serializers.UUIDField()
+    updated_at = serializers.DateTimeField()
+
+    is_valid = serializers.BooleanField()
+    is_complete = serializers.BooleanField()
+
+    missing_sections = serializers.ListField(
+        child=serializers.DictField(),
+    )
+
+    missing_fields = serializers.ListField(
+        child=serializers.DictField(),
+    )
+
+    errors = serializers.ListField(
+        child=serializers.CharField(),
+    )

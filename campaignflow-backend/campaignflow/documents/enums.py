@@ -44,6 +44,7 @@ class DocumentFieldType(models.TextChoices):
     BOOLEAN = "boolean", "Boolean"
     CHOICE = "choice", "Choice"
     REFERENCE = "reference", "Reference"
+    RICH_TEXT = "rich_text", "Rich text"
 
 
 class DocumentTemplateStatus(models.TextChoices):
