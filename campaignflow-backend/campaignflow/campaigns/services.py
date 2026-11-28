@@ -1,10 +1,10 @@
-
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, ValidationError
 
 from campaignflow.campaigns.models import Campaign
+from campaignflow.clients.selectors import ClientSelector
 from campaignflow.campaigns.selectors import CampaignSelector
 
 
@@ -32,6 +32,7 @@ class CampaignService:
     }
 
     CREATE_FIELDS = {
+        "client_id",
         "name",
         "description",
         "goal",
@@ -93,6 +94,11 @@ class CampaignService:
                 )
             })
 
+    @staticmethod
+    def validate_client(*, workspace, client_id):
+        if client_id is not None and ClientSelector.get_by_id(workspace=workspace, client_id=client_id, lock=True) is None:
+            raise ValidationError({"client_id": "Active client not found in this workspace."})
+
     @classmethod
     @transaction.atomic
     def create_campaign(cls, *, workspace, user, data):
@@ -100,6 +106,7 @@ class CampaignService:
 
         cls.validate_fields(data=data, allowed_fields=cls.CREATE_FIELDS,)
 
+        cls.validate_client(workspace=workspace, client_id=data.get("client_id"))
         campaign = Campaign(workspace=workspace, created_by=user, status=Campaign.Status.DRAFT, **data,)
 
         cls.validate_campaign(campaign)
@@ -118,6 +125,9 @@ class CampaignService:
         data = data.copy()
 
         cls.validate_fields(data=data, allowed_fields=cls.UPDATE_FIELDS,)
+
+        if "client_id" in data:
+            cls.validate_client(workspace=workspace, client_id=data["client_id"])
 
         changed_fields = set()
         launch_at_changed = False
@@ -143,6 +153,9 @@ class CampaignService:
 
         cls.validate_campaign(campaign)
 
+        if "client_id" in changed_fields:
+            changed_fields.remove("client_id")
+            changed_fields.add("client")
         campaign.save(update_fields=[*sorted(changed_fields), "updated_at"])
 
         return campaign

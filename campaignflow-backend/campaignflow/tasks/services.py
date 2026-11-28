@@ -44,7 +44,7 @@ class TaskService:
         if assignee_id is None:
             return None
 
-        member = WorkspaceMember.objects.filter(id=assignee_id, workspace=workspace).first()
+        member = WorkspaceMember.objects.filter(id=assignee_id, workspace=workspace, user__is_active=True).exclude(role=WorkspaceMember.Role.GUEST).first()
         if member is None:
             raise ValidationError({"assignee_id": "Workspace member not found."})
 
@@ -125,7 +125,7 @@ class TaskService:
             raise NotFound("Task not found.")
 
         campaign = CampaignRevisionService.lock_campaign(workspace=workspace, campaign_id=campaign_id)
-        task = Task.objects.select_for_update().filter(
+        task = Task.objects.select_for_update(of=("self",)).filter(
             id=task_id, campaign__workspace=workspace, campaign__is_archived=False
         ).first()
         if task is None:
@@ -210,7 +210,7 @@ class TaskService:
             raise NotFound("Task not found.")
 
         campaign = CampaignRevisionService.lock_campaign(workspace=workspace, campaign_id=campaign_id)
-        task = Task.objects.select_for_update().filter(
+        task = Task.objects.select_for_update(of=("self",)).filter(
             id=task_id, campaign__workspace=workspace, campaign__is_archived=False
         ).first()
         if task is None:
@@ -279,7 +279,7 @@ class TaskDependencyService:
         if TaskDependency.objects.filter(task=task, depends_on_task=depends_on_task,).exists():
             raise ValidationError({"depends_on_task_id": "This dependency already exists."})
 
-        graph = TaskDependencySelector.get_campaign_graph(campaign_id=campaign.id,)
+        graph = TaskDependencySelector.get_campaign_graph(workspace=workspace, campaign_id=campaign.id,)
 
         if cls.creates_cycle(graph=graph, task_id=task.id, depends_on_task_id=depends_on_task.id,):
             raise ValidationError({"depends_on_task_id": "Circular dependency detected."})

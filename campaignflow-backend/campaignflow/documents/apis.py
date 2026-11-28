@@ -1,6 +1,8 @@
+import json
+
 from django.http import FileResponse, Http404
 from rest_framework import serializers, status
-from rest_framework.exceptions import NotFound
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.parsers import MultiPartParser, FormParser
 from campaignflow.documents.permissions import TaskAttachmentPermission
@@ -61,6 +63,16 @@ from campaignflow.documents.serializers import (
 )
 from campaignflow.documents.services import DocumentTemplateService
 
+
+from campaignflow.documents.pagination import DocumentTableRowPagination
+from campaignflow.documents.services import DocumentTableService
+from campaignflow.documents.serializers import (
+    DocumentTableOutputSerializer, DocumentTableRowOutputSerializer,
+    DocumentTableQuerySerializer, DocumentTableRowsCreateSerializer,
+    DocumentTableRowUpdateSerializer, DocumentTableRowDeleteSerializer,
+    DocumentTableBulkUpdateSerializer, DocumentTableBulkDeleteSerializer,
+    DocumentTableAggregationSerializer, DocumentTablePasteSerializer,
+)
 
 class TaskAttachmentOutputSerializer(serializers.Serializer):
     id = serializers.UUIDField()
@@ -145,6 +157,21 @@ class TaskAttachmentDownloadApi(PrivateApi):
             filename=attachment.original_filename, content_type="application/octet-stream",
         )
 
+def get_query_data(request, *, json_fields=()):
+    data = {}
+    for key, values in request.query_params.lists():
+        if len(values) != 1:
+            raise ValidationError({key: "Duplicate query parameter."})
+        value = values[0]
+        if key in json_fields:
+            try:
+                value = json.loads(value)
+            except (ValueError, RecursionError) as exc:
+                raise ValidationError({key: "Invalid JSON query parameter."}) from exc
+        data[key] = value
+    return data
+
+
 def template_response(template, membership, response_status=status.HTTP_200_OK):
     serializer = DocumentTemplateDetailsSerializer(
         template, context={"membership": membership},
@@ -157,7 +184,7 @@ class DocumentTemplateListApi(PrivateApi):
 
     def get(self, request, workspace_id, *args, **kwargs):
         serializer = DocumentTemplateFilterSerializer(
-            data=request.query_params.dict(),
+            data=get_query_data(request),
         )
         serializer.is_valid(raise_exception=True)
 
@@ -409,7 +436,7 @@ class DocumentListApi(DocumentBaseApi):
 
     def get(self, request, workspace_id, campaign_id=None):
         serializer = DocumentListFilterSerializer(
-            data=request.query_params.dict(),
+            data=get_query_data(request),
         )
         serializer.is_valid(raise_exception=True)
 
@@ -426,6 +453,8 @@ class DocumentListApi(DocumentBaseApi):
             "template_version__structure",
             "template_version__template__draft_structure",
         )
+
+        queryset = queryset.defer("content", "structure_snapshot", "template_version__structure", "template_version__template__draft_structure")
 
         paginator = DocumentPagination()
         page = paginator.paginate_queryset(queryset, request, view=self)
@@ -758,3 +787,76 @@ class DocumentValidationApi(DocumentEditingBaseApi):
         serializer = DocumentValidationOutputSerializer(result)
 
         return Response(serializer.data)
+
+
+class DocumentTableBaseApi(PrivateApi):
+    @staticmethod
+    def validate_input(serializer_class, data):
+        serializer = serializer_class(data=data)
+        serializer.is_valid(raise_exception=True)
+        return serializer.validated_data
+
+    @staticmethod
+    def row_response(rows, *, many=False, status_code=status.HTTP_200_OK):
+        return Response(DocumentTableRowOutputSerializer(rows, many=many).data, status=status_code)
+
+
+class DocumentTableListApi(DocumentTableBaseApi):
+    def get(self, request, workspace_id, document_id):
+        tables, _ = DocumentTableService.get_tables(workspace_id=workspace_id, document_id=document_id, user=request.user)
+        return Response(DocumentTableOutputSerializer(tables, many=True).data)
+
+
+class DocumentTableRowsApi(DocumentTableBaseApi):
+    def get(self, request, workspace_id, document_id, table_id):
+        data = self.validate_input(DocumentTableQuerySerializer, get_query_data(request, json_fields=("filters", "sorting")))
+        data = {key: value for key, value in data.items() if key not in {"page", "page_size"}}
+        rows = DocumentTableService.get_rows(workspace_id=workspace_id, document_id=document_id, table_id=table_id, user=request.user, **data)
+        paginator = DocumentTableRowPagination()
+        page = paginator.paginate_queryset(rows, request, view=self)
+        return paginator.get_paginated_response(DocumentTableRowOutputSerializer(page, many=True).data)
+
+    def post(self, request, workspace_id, document_id, table_id):
+        data = self.validate_input(DocumentTableRowsCreateSerializer, request.data)
+        rows = DocumentTableService.create_rows(workspace_id=workspace_id, document_id=document_id, table_id=table_id, user=request.user, **data)
+        return self.row_response(rows, many=True, status_code=status.HTTP_201_CREATED)
+
+
+class DocumentTableRowDetailsApi(DocumentTableBaseApi):
+    def patch(self, request, workspace_id, document_id, table_id, row_id):
+        data = self.validate_input(DocumentTableRowUpdateSerializer, request.data)
+        row = DocumentTableService.update_row(workspace_id=workspace_id, document_id=document_id, table_id=table_id, row_id=row_id, user=request.user, **data)
+        return self.row_response(row)
+
+    def delete(self, request, workspace_id, document_id, table_id, row_id):
+        data = self.validate_input(DocumentTableRowDeleteSerializer, request.data)
+        DocumentTableService.delete_row(workspace_id=workspace_id, document_id=document_id, table_id=table_id, row_id=row_id, user=request.user, **data)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class DocumentTableBulkUpdateApi(DocumentTableBaseApi):
+    def patch(self, request, workspace_id, document_id, table_id):
+        data = self.validate_input(DocumentTableBulkUpdateSerializer, request.data)
+        rows = DocumentTableService.bulk_update_rows(workspace_id=workspace_id, document_id=document_id, table_id=table_id, user=request.user, **data)
+        return self.row_response(rows, many=True)
+
+
+class DocumentTableBulkDeleteApi(DocumentTableBaseApi):
+    def post(self, request, workspace_id, document_id, table_id):
+        data = self.validate_input(DocumentTableBulkDeleteSerializer, request.data)
+        deleted_count = DocumentTableService.bulk_delete_rows(workspace_id=workspace_id, document_id=document_id, table_id=table_id, user=request.user, **data)
+        return Response({"deleted_count": deleted_count})
+
+
+class DocumentTableAggregationsApi(DocumentTableBaseApi):
+    def post(self, request, workspace_id, document_id, table_id):
+        data = self.validate_input(DocumentTableAggregationSerializer, request.data)
+        result = DocumentTableService.get_aggregations(workspace_id=workspace_id, document_id=document_id, table_id=table_id, user=request.user, **data)
+        return Response(result)
+
+
+class DocumentTablePasteApi(DocumentTableBaseApi):
+    def post(self, request, workspace_id, document_id, table_id):
+        data = self.validate_input(DocumentTablePasteSerializer, request.data)
+        rows = DocumentTableService.bulk_update_rows(workspace_id=workspace_id, document_id=document_id, table_id=table_id, user=request.user, **data)
+        return self.row_response(rows, many=True)

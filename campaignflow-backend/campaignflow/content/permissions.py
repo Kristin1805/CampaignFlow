@@ -1,7 +1,9 @@
 from rest_framework.exceptions import NotFound, PermissionDenied
 
-from campaignflow.content.constants import EDITABLE_CONTENT_STATUSES, MEMBER_CONTENT_TRANSITIONS, \
-    CALENDAR_RESCHEDULABLE_STATUSES
+from campaignflow.content.constants import (
+    EDITABLE_CONTENT_STATUSES, MEMBER_CONTENT_TRANSITIONS,
+    CALENDAR_RESCHEDULABLE_STATUSES,
+)
 from campaignflow.organization.models import WorkspaceMember
 from campaignflow.organization.selectors import WorkspaceSelector
 
@@ -34,26 +36,54 @@ class ContentPermission:
             raise PermissionDenied("You cannot manage workspace content.")
 
     @staticmethod
-    def require_view(cls=None, *, membership):
+    def require_view(*, membership):
         if membership.role == WorkspaceMember.Role.GUEST:
             raise PermissionDenied("You cannot view workspace content.")
 
+    @staticmethod
+    def belongs_to_workspace(*, membership, content_item):
+        return content_item.campaign.workspace_id == membership.workspace_id
+
+    @classmethod
+    def require_active_content(cls, *, membership, content_item):
+        cls.require_view(membership=membership)
+
+        if not cls.belongs_to_workspace(membership=membership, content_item=content_item):
+            raise NotFound("Content item not found.")
+
+        if content_item.is_archived or content_item.campaign.is_archived:
+            raise PermissionDenied("Archived content cannot be modified.")
+
+    @classmethod
+    def can_edit(cls, *, membership, content_item):
+        return (
+            cls.belongs_to_workspace(membership=membership, content_item=content_item)
+            and not content_item.is_archived
+            and not content_item.campaign.is_archived
+            and content_item.status in EDITABLE_CONTENT_STATUSES
+            and (
+                cls.is_management(membership=membership)
+                or (
+                    membership.role == WorkspaceMember.Role.MEMBER
+                    and content_item.assignee_id == membership.id
+                )
+            )
+        )
+
     @classmethod
     def require_edit(cls, *, membership, content_item):
+        cls.require_active_content(membership=membership, content_item=content_item)
+
         if cls.is_management(membership=membership):
             return
 
-        if membership.role != WorkspaceMember.Role.MEMBER:
+        if not cls.can_edit(membership=membership, content_item=content_item):
             raise PermissionDenied("You cannot edit this content.")
-
-        if content_item.assignee_id != membership.id:
-            raise PermissionDenied("This content is not assigned to you.")
-
-        if content_item.status not in EDITABLE_CONTENT_STATUSES:
-            raise PermissionDenied("Content cannot be edited in its current status.")
 
     @classmethod
     def require_status_change(cls, *, membership, content_item, new_status):
+        cls.require_active_content(membership=membership, content_item=content_item)
+
         if cls.is_management(membership=membership):
             return
 
@@ -62,11 +92,11 @@ class ContentPermission:
         if new_status not in MEMBER_CONTENT_TRANSITIONS:
             raise PermissionDenied("You cannot perform this status transition.")
 
-
     @classmethod
     def can_reschedule(cls, *, membership, content_item):
         return (
-            cls.is_management(membership=membership)
+            cls.belongs_to_workspace(membership=membership, content_item=content_item)
+            and cls.is_management(membership=membership)
             and not content_item.is_archived
             and not content_item.campaign.is_archived
             and content_item.status in CALENDAR_RESCHEDULABLE_STATUSES
@@ -74,6 +104,7 @@ class ContentPermission:
 
     @classmethod
     def require_reschedule(cls, *, membership, content_item):
+        cls.require_active_content(membership=membership, content_item=content_item)
         cls.require_management(membership=membership)
 
         if not cls.can_reschedule(membership=membership, content_item=content_item):
@@ -81,25 +112,22 @@ class ContentPermission:
 
     @classmethod
     def get_calendar_actions(cls, *, membership, content_item):
-        can_edit = (
-            not content_item.is_archived
-            and not content_item.campaign.is_archived
-            and content_item.status in EDITABLE_CONTENT_STATUSES
-            and (
-                cls.is_management(membership=membership)
-                or (membership.role == WorkspaceMember.Role.MEMBER and content_item.assignee_id == membership.id)
-            )
+        same_workspace = cls.belongs_to_workspace(
+            membership=membership, content_item=content_item,
         )
 
-        can_reschedule = cls.can_reschedule(membership=membership, content_item=content_item,)
+        can_view = same_workspace and membership.role != WorkspaceMember.Role.GUEST
+        can_edit = cls.can_edit(membership=membership, content_item=content_item)
+        can_reschedule = cls.can_reschedule(membership=membership, content_item=content_item)
 
         return {
-            "can_view": membership.role != WorkspaceMember.Role.GUEST,
+            "can_view": can_view,
             "can_edit": can_edit,
             "can_reschedule": can_reschedule,
             "can_unschedule": can_reschedule and content_item.publication_at is not None,
             "can_archive": (
-                cls.is_management(membership=membership)
+                same_workspace
+                and cls.is_management(membership=membership)
                 and not content_item.is_archived
                 and not content_item.campaign.is_archived
             ),

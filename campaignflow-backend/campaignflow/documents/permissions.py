@@ -5,35 +5,95 @@ from campaignflow.organization.models import WorkspaceMember
 from campaignflow.organization.selectors import WorkspaceSelector
 
 
-class TaskAttachmentPermission:
+class WorkspaceDocumentPermission:
+
+    MANAGEMENT_ROLES = frozenset({
+        WorkspaceMember.Role.ADMIN,
+        WorkspaceMember.Role.MANAGER,
+    })
+
+    ACCESS_ROLES = frozenset({
+        WorkspaceMember.Role.ADMIN,
+        WorkspaceMember.Role.MANAGER,
+        WorkspaceMember.Role.MEMBER,
+    })
+
     @staticmethod
-    def get_membership(*, workspace_id, user):
+    def require_authenticated(*, user):
+        if not user or not user.is_authenticated or not user.is_active:
+            raise PermissionDenied("Authentication required.")
+
+    @classmethod
+    def get_membership(cls, *, workspace_id, user):
+        cls.require_authenticated(user=user)
+
         membership = WorkspaceSelector.get_membership(
-            workspace_id=workspace_id,
-            user=user,
+            workspace_id=workspace_id, user=user,
         )
 
         if membership is None:
             raise NotFound("Workspace not found.")
+
         return membership
 
-    @staticmethod
-    def require_upload(*, membership):
-        if membership.role not in (
-            WorkspaceMember.Role.ADMIN,
-            WorkspaceMember.Role.MANAGER,
-            WorkspaceMember.Role.MEMBER,
-        ):
-            raise PermissionDenied(
-                "You do not have permission to upload attachments."
-            )
+    @classmethod
+    def can_access(cls, *, membership):
+        return membership.role in cls.ACCESS_ROLES
+
+    @classmethod
+    def is_management(cls, *, membership):
+        return membership.role in cls.MANAGEMENT_ROLES
 
     @staticmethod
-    def require_delete(*, membership, attachment, user):
-        if membership.role in (
-            WorkspaceMember.Role.ADMIN,
-            WorkspaceMember.Role.MANAGER,
+    def belongs_to_workspace(*, membership, workspace_id):
+        return membership.workspace_id == workspace_id
+
+    @classmethod
+    def require_workspace(cls, *, membership, workspace_id):
+        if not cls.belongs_to_workspace(
+            membership=membership, workspace_id=workspace_id,
         ):
+            raise NotFound("Resource not found.")
+
+
+class TaskAttachmentPermission(WorkspaceDocumentPermission):
+
+    @classmethod
+    def require_upload(cls, *, membership, task=None):
+        if not cls.can_access(membership=membership):
+            raise PermissionDenied(
+                "You do not have permission to upload attachments.",
+            )
+
+        if task is not None:
+            cls.require_workspace(
+                membership=membership,
+                workspace_id=task.campaign.workspace_id,
+            )
+
+            if task.campaign.is_archived:
+                raise PermissionDenied(
+                    "Attachments cannot be uploaded to archived campaigns.",
+                )
+
+    @classmethod
+    def require_delete(cls, *, membership, attachment, user):
+        cls.require_authenticated(user=user)
+
+        if membership.user_id != user.id:
+            raise PermissionDenied("Invalid workspace membership.")
+
+        cls.require_workspace(
+            membership=membership,
+            workspace_id=attachment.task.campaign.workspace_id,
+        )
+
+        if attachment.task.campaign.is_archived:
+            raise PermissionDenied(
+                "Attachments in archived campaigns cannot be deleted.",
+            )
+
+        if cls.is_management(membership=membership):
             return
 
         if (
@@ -43,136 +103,223 @@ class TaskAttachmentPermission:
             return
 
         raise PermissionDenied(
-            "You do not have permission to delete this attachment."
+            "You do not have permission to delete this attachment.",
         )
 
 
-class DocumentTemplatePermission:
-    MANAGEMENT_ROLES = {
-        WorkspaceMember.Role.ADMIN,
-        WorkspaceMember.Role.MANAGER,
-    }
-
-    @staticmethod
-    def get_membership(*, workspace_id, user):
-        if not user or not user.is_authenticated or not user.is_active:
-            raise PermissionDenied("Authentication required.")
-
-        membership = WorkspaceSelector.get_membership(
-            workspace_id=workspace_id,
-            user=user,
-        )
-
-        if membership is None:
-            raise NotFound("Workspace not found.")
-
-        return membership
+class DocumentTemplatePermission(WorkspaceDocumentPermission):
 
     @classmethod
-    def is_management(cls, *, membership):
-        return membership.role in cls.MANAGEMENT_ROLES
+    def can_view(cls, *, membership, template=None):
+        if not cls.can_access(membership=membership):
+            return False
 
-    @staticmethod
-    def require_view(*, membership):
-        if membership.role == WorkspaceMember.Role.GUEST:
+        if template is not None:
+            return cls.belongs_to_workspace(
+                membership=membership,
+                workspace_id=template.workspace_id,
+            )
+
+        return True
+
+    @classmethod
+    def require_view(cls, *, membership, template=None):
+        if template is not None:
+            cls.require_workspace(
+                membership=membership,
+                workspace_id=template.workspace_id,
+            )
+
+        if not cls.can_view(
+            membership=membership, template=template,
+        ):
             raise PermissionDenied(
-                "You cannot view document templates."
+                "You cannot view document templates.",
             )
 
     @classmethod
     def require_management(cls, *, membership):
         if not cls.is_management(membership=membership):
             raise PermissionDenied(
-                "You cannot manage document templates."
+                "You cannot manage document templates.",
             )
 
     @classmethod
+    def can_edit(cls, *, membership, template, allow_archived=False):
+        return (
+            cls.can_view(membership=membership, template=template)
+            and cls.is_management(membership=membership)
+            and not template.is_system
+            and (allow_archived or not template.is_archived)
+        )
+
+    @classmethod
     def require_edit(cls, *, membership, template, allow_archived=False):
+        cls.require_view(
+            membership=membership, template=template,
+        )
+
         cls.require_management(membership=membership)
 
         if template.is_system:
             raise PermissionDenied(
                 "System templates cannot be modified. "
-                "Duplicate the template instead."
+                "Duplicate the template instead.",
             )
 
         if template.is_archived and not allow_archived:
             raise PermissionDenied(
-                "Archived templates cannot be modified."
+                "Archived templates cannot be modified.",
+            )
+
+    @classmethod
+    def can_duplicate(cls, *, membership, template):
+        return (
+            cls.can_view(membership=membership, template=template)
+            and cls.is_management(membership=membership)
+            and not template.is_archived
+        )
+
+    @classmethod
+    def require_duplicate(cls, *, membership, template):
+        cls.require_view(
+            membership=membership, template=template,
+        )
+
+        if not cls.can_duplicate(
+            membership=membership, template=template,
+        ):
+            raise PermissionDenied(
+                "You cannot duplicate this document template.",
+            )
+
+    @classmethod
+    def can_restore(cls, *, membership, template):
+        return (
+            cls.can_view(membership=membership, template=template)
+            and cls.is_management(membership=membership)
+            and not template.is_system
+            and template.is_archived
+        )
+
+    @classmethod
+    def require_restore(cls, *, membership, template):
+        cls.require_view(
+            membership=membership, template=template,
+        )
+
+        if not cls.can_restore(
+            membership=membership, template=template,
+        ):
+            raise PermissionDenied(
+                "You cannot restore this document template.",
             )
 
     @classmethod
     def get_actions(cls, *, membership, template):
-        is_management = cls.is_management(membership=membership)
+        can_view = cls.can_view(
+            membership=membership, template=template,
+        )
 
-        can_edit = (
-            is_management
-            and not template.is_system
-            and not template.is_archived
+        can_edit = cls.can_edit(
+            membership=membership, template=template,
         )
 
         return {
-            "can_view": membership.role != WorkspaceMember.Role.GUEST,
+            "can_view": can_view,
             "can_edit": can_edit,
             "can_publish": can_edit,
-            "can_duplicate": is_management and not template.is_archived,
-            "can_archive": can_edit,
-            "can_restore": (
-                is_management
-                and not template.is_system
-                and template.is_archived
+            "can_duplicate": cls.can_duplicate(
+                membership=membership, template=template,
             ),
-            "can_view_draft": is_management,
+            "can_archive": can_edit,
+            "can_restore": cls.can_restore(
+                membership=membership, template=template,
+            ),
+            "can_view_draft": (
+                can_view and cls.is_management(membership=membership)
+            ),
             "can_restore_version": can_edit,
         }
 
 
-class DocumentPermission:
-
-    MANAGEMENT_ROLES = {
-        WorkspaceMember.Role.ADMIN,
-        WorkspaceMember.Role.MANAGER,
-    }
+class DocumentPermission(WorkspaceDocumentPermission):
 
     @classmethod
     def get_membership(cls, *, workspace_id, user):
-        membership = DocumentTemplatePermission.get_membership(
-            workspace_id=workspace_id,
-            user=user,
+        membership = super().get_membership(
+            workspace_id=workspace_id, user=user,
         )
 
         cls.require_view(membership=membership)
 
         return membership
 
-    @classmethod
-    def is_management(cls, *, membership):
-        return membership.role in cls.MANAGEMENT_ROLES
-
     @staticmethod
-    def require_view(*, membership):
-        if membership.role == WorkspaceMember.Role.GUEST:
+    def is_active(*, document):
+        return (
+            not document.is_archived
+            and not document.campaign.is_archived
+        )
+
+    @classmethod
+    def can_view(cls, *, membership, document=None):
+        if not cls.can_access(membership=membership):
+            return False
+
+        if document is not None:
+            return cls.belongs_to_workspace(
+                membership=membership,
+                workspace_id=document.campaign.workspace_id,
+            )
+
+        return True
+
+    @classmethod
+    def require_view(cls, *, membership, document=None):
+        if document is not None:
+            cls.require_workspace(
+                membership=membership,
+                workspace_id=document.campaign.workspace_id,
+            )
+
+        if not cls.can_view(
+            membership=membership, document=document,
+        ):
             raise PermissionDenied(
-                "You cannot view workspace documents."
+                "You cannot view workspace documents.",
             )
 
     @classmethod
     def require_management(cls, *, membership):
         if not cls.is_management(membership=membership):
             raise PermissionDenied(
-                "You cannot manage workspace documents."
+                "You cannot manage workspace documents.",
             )
 
     @classmethod
-    def require_create(cls, *, membership):
+    def require_create(cls, *, membership, campaign=None):
         cls.require_view(membership=membership)
+
+        if campaign is not None:
+            cls.require_workspace(
+                membership=membership,
+                workspace_id=campaign.workspace_id,
+            )
+
+            if campaign.is_archived:
+                raise PermissionDenied(
+                    "Documents cannot be created in archived campaigns.",
+                )
 
     @classmethod
     def can_edit(cls, *, membership, document):
-        if membership.workspace_id != document.campaign.workspace_id:
+        if not cls.can_view(
+            membership=membership, document=document,
+        ):
             return False
 
-        if document.is_archived or document.campaign.is_archived:
+        if not cls.is_active(document=document):
             return False
 
         if cls.is_management(membership=membership):
@@ -185,70 +332,155 @@ class DocumentPermission:
 
     @classmethod
     def require_edit(cls, *, membership, document):
+        cls.require_view(
+            membership=membership, document=document,
+        )
+
         if not cls.can_edit(
-            membership=membership,
-            document=document,
+            membership=membership, document=document,
         ):
             raise PermissionDenied(
-                "You cannot edit this document."
+                "You cannot edit this document.",
             )
 
     @classmethod
     def can_edit_content(cls, *, membership, document):
         return (
-            cls.can_edit(
-                membership=membership,
-                document=document,
-            )
+            cls.can_edit(membership=membership, document=document)
             and document.status in DOCUMENT_EDITABLE_STATUSES
         )
 
     @classmethod
     def require_content_edit(cls, *, membership, document):
-        if not cls.can_edit_content(
-            membership=membership,
-            document=document,
-        ):
+        cls.require_edit(
+            membership=membership, document=document,
+        )
+
+        if document.status not in DOCUMENT_EDITABLE_STATUSES:
             raise PermissionDenied(
-                "Document content cannot be edited in its current state."
+                "Document content cannot be edited in its current state.",
             )
+
+    @classmethod
+    def can_edit_structure(cls, *, membership, document):
+        return cls.can_edit_content(
+            membership=membership, document=document,
+        )
 
     @classmethod
     def require_structure_edit(cls, *, membership, document):
         cls.require_content_edit(
-            membership=membership,
-            document=document,
+            membership=membership, document=document,
         )
 
     @classmethod
-    def get_actions(cls, *, membership, document):
-        same_workspace = (
-            membership.workspace_id == document.campaign.workspace_id
+    def can_change_status(cls, *, membership, document):
+        return cls.can_edit(
+            membership=membership, document=document,
         )
 
-        can_view = (
-            same_workspace
-            and membership.role != WorkspaceMember.Role.GUEST
+    @classmethod
+    def require_status_change(cls, *, membership, document):
+        cls.require_edit(
+            membership=membership, document=document,
         )
 
-        is_management = (
-            same_workspace
+    @classmethod
+    def can_change_owner(cls, *, membership, document):
+        return (
+            cls.can_view(membership=membership, document=document)
             and cls.is_management(membership=membership)
+            and cls.is_active(document=document)
         )
 
-        is_active = (
-            not document.is_archived
+    @classmethod
+    def require_owner_change(cls, *, membership, document):
+        cls.require_view(
+            membership=membership, document=document,
+        )
+
+        if not cls.can_change_owner(
+            membership=membership, document=document,
+        ):
+            raise PermissionDenied(
+                "You cannot change the document owner.",
+            )
+
+    @classmethod
+    def can_duplicate(cls, *, membership, document):
+        return (
+            cls.can_view(membership=membership, document=document)
+            and cls.is_active(document=document)
+        )
+
+    @classmethod
+    def require_duplicate(cls, *, membership, document):
+        cls.require_view(
+            membership=membership, document=document,
+        )
+
+        if not cls.can_duplicate(
+            membership=membership, document=document,
+        ):
+            raise PermissionDenied(
+                "You cannot duplicate this document.",
+            )
+
+    @classmethod
+    def can_archive(cls, *, membership, document):
+        return (
+            cls.can_view(membership=membership, document=document)
+            and cls.is_management(membership=membership)
+            and cls.is_active(document=document)
+        )
+
+    @classmethod
+    def require_archive(cls, *, membership, document):
+        cls.require_view(
+            membership=membership, document=document,
+        )
+
+        if not cls.can_archive(
+            membership=membership, document=document,
+        ):
+            raise PermissionDenied(
+                "You cannot archive this document.",
+            )
+
+    @classmethod
+    def can_restore(cls, *, membership, document):
+        return (
+            cls.can_view(membership=membership, document=document)
+            and cls.is_management(membership=membership)
+            and document.is_archived
             and not document.campaign.is_archived
         )
 
-        can_edit = cls.can_edit(
-            membership=membership,
-            document=document,
+    @classmethod
+    def require_restore(cls, *, membership, document):
+        cls.require_view(
+            membership=membership, document=document,
         )
 
-        can_edit_content = (
-            can_edit
-            and document.status in DOCUMENT_EDITABLE_STATUSES
+        if not cls.can_restore(
+            membership=membership, document=document,
+        ):
+            raise PermissionDenied(
+                "You cannot restore this document.",
+            )
+
+    @classmethod
+    def get_actions(cls, *, membership, document):
+        can_view = cls.can_view(
+            membership=membership, document=document,
+        )
+
+        can_edit = cls.can_edit(
+            membership=membership, document=document,
+        )
+
+        can_edit_content = cls.can_edit_content(
+            membership=membership, document=document,
         )
 
         return {
@@ -257,11 +489,269 @@ class DocumentPermission:
             "can_edit_content": can_edit_content,
             "can_edit_structure": can_edit_content,
             "can_change_status": can_edit,
-            "can_duplicate": can_view and is_active,
-            "can_archive": is_management and is_active,
-            "can_restore": (
-                is_management
-                and document.is_archived
-                and not document.campaign.is_archived
+            "can_change_owner": cls.can_change_owner(
+                membership=membership, document=document,
             ),
+            "can_view_tables": can_view,
+            "can_edit_table_rows": can_edit_content,
+            "can_edit_table_structure": can_edit_content,
+            "can_manage_table_preferences": can_view,
+            "can_duplicate": cls.can_duplicate(
+                membership=membership, document=document,
+            ),
+            "can_archive": cls.can_archive(
+                membership=membership, document=document,
+            ),
+            "can_restore": cls.can_restore(
+                membership=membership, document=document,
+            ),
+        }
+
+
+class DocumentTablePermission:
+
+    @staticmethod
+    def belongs_to_document(*, document, table):
+        return table.document_id == document.id
+
+    @staticmethod
+    def belongs_to_table(*, table, row):
+        return row.table_id == table.id
+
+    @classmethod
+    def require_document_scope(cls, *, document, table):
+        if not cls.belongs_to_document(
+            document=document, table=table,
+        ):
+            raise NotFound("Document table not found.")
+
+    @classmethod
+    def require_row_scope(cls, *, table, row):
+        if not cls.belongs_to_table(table=table, row=row):
+            raise NotFound("Document table row not found.")
+
+    @classmethod
+    def can_view(cls, *, membership, document, table=None):
+        if not DocumentPermission.can_view(
+            membership=membership, document=document,
+        ):
+            return False
+
+        if table is not None:
+            return cls.belongs_to_document(
+                document=document, table=table,
+            )
+
+        return True
+
+    @classmethod
+    def require_view(cls, *, membership, document, table=None):
+        DocumentPermission.require_view(
+            membership=membership, document=document,
+        )
+
+        if table is not None:
+            cls.require_document_scope(
+                document=document, table=table,
+            )
+
+    @classmethod
+    def can_edit_rows(cls, *, membership, document, table=None):
+        return (
+            cls.can_view(
+                membership=membership, document=document, table=table,
+            )
+            and DocumentPermission.can_edit_content(
+                membership=membership, document=document,
+            )
+        )
+
+    @classmethod
+    def require_row_edit(cls, *, membership, document, table, row=None):
+        cls.require_view(
+            membership=membership, document=document, table=table,
+        )
+
+        if row is not None:
+            cls.require_row_scope(table=table, row=row)
+
+        DocumentPermission.require_content_edit(
+            membership=membership, document=document,
+        )
+
+    @classmethod
+    def can_edit_structure(cls, *, membership, document, table=None):
+        return (
+            cls.can_view(
+                membership=membership, document=document, table=table,
+            )
+            and DocumentPermission.can_edit_structure(
+                membership=membership, document=document,
+            )
+        )
+
+    @classmethod
+    def require_structure_edit(cls, *, membership, document, table=None):
+        cls.require_view(
+            membership=membership, document=document, table=table,
+        )
+
+        DocumentPermission.require_structure_edit(
+            membership=membership, document=document,
+        )
+
+    @classmethod
+    def require_create(cls, *, membership, document):
+        cls.require_structure_edit(
+            membership=membership, document=document,
+        )
+
+    @classmethod
+    def require_delete(cls, *, membership, document, table):
+        cls.require_structure_edit(
+            membership=membership, document=document, table=table,
+        )
+
+    @classmethod
+    def require_bulk_edit(cls, *, membership, document, table):
+        cls.require_row_edit(
+            membership=membership, document=document, table=table,
+        )
+
+    @classmethod
+    def require_column_edit(cls, *, membership, document, table):
+        cls.require_structure_edit(
+            membership=membership, document=document, table=table,
+        )
+
+    @staticmethod
+    def can_edit_column(*, column):
+        return (
+            column.get("editable", True)
+            and column.get("type") != "calculated"
+        )
+
+    @classmethod
+    def require_cell_edit(
+        cls, *, membership, document, table, column, row=None,
+    ):
+        cls.require_row_edit(
+            membership=membership, document=document,
+            table=table, row=row,
+        )
+
+        if not cls.can_edit_column(column=column):
+            raise PermissionDenied(
+                f"Column '{column['id']}' is read-only.",
+            )
+
+    @classmethod
+    def require_writable_columns(
+        cls, *, membership, document, table, column_ids,
+    ):
+        cls.require_row_edit(
+            membership=membership, document=document, table=table,
+        )
+
+        columns = {
+            column["id"]: column
+            for column in table.columns
+        }
+
+        for column_id in column_ids:
+            column = columns.get(column_id)
+
+            if column is None:
+                raise NotFound("Document table column not found.")
+
+            if not cls.can_edit_column(column=column):
+                raise PermissionDenied(
+                    f"Column '{column_id}' is read-only.",
+                )
+
+    @classmethod
+    def can_manage_preferences(cls, *, membership, document, table):
+        return cls.can_view(
+            membership=membership, document=document, table=table,
+        )
+
+    @classmethod
+    def require_preferences(
+        cls, *, membership, document, table, user, preference=None,
+    ):
+        WorkspaceDocumentPermission.require_authenticated(user=user)
+
+        cls.require_view(
+            membership=membership, document=document, table=table,
+        )
+
+        if membership.user_id != user.id:
+            raise PermissionDenied("Invalid workspace membership.")
+
+        if preference is not None:
+            if (
+                preference.table_id != table.id
+                or preference.user_id != user.id
+            ):
+                raise NotFound("Document table preference not found.")
+
+    @classmethod
+    def get_column_actions(cls, *, membership, document, table, column):
+        can_edit_rows = cls.can_edit_rows(
+            membership=membership, document=document, table=table,
+        )
+
+        can_edit_structure = cls.can_edit_structure(
+            membership=membership, document=document, table=table,
+        )
+
+        is_writable = cls.can_edit_column(column=column)
+
+        return {
+            "can_edit_cells": can_edit_rows and is_writable,
+            "can_edit_definition": can_edit_structure,
+            "can_delete": can_edit_structure,
+            "can_reorder": can_edit_structure,
+        }
+
+    @classmethod
+    def get_actions(cls, *, membership, document, table):
+        can_view = cls.can_view(
+            membership=membership, document=document, table=table,
+        )
+
+        can_edit_rows = cls.can_edit_rows(
+            membership=membership, document=document, table=table,
+        )
+
+        can_edit_structure = cls.can_edit_structure(
+            membership=membership, document=document, table=table,
+        )
+
+        return {
+            "can_view": can_view,
+            "can_edit_rows": can_edit_rows,
+            "can_create_rows": can_edit_rows,
+            "can_update_rows": can_edit_rows,
+            "can_delete_rows": can_edit_rows,
+            "can_duplicate_rows": can_edit_rows,
+            "can_reorder_rows": can_edit_rows,
+            "can_edit_cells": can_edit_rows,
+            "can_bulk_update": can_edit_rows,
+            "can_bulk_create": can_edit_rows,
+            "can_bulk_delete": can_edit_rows,
+            "can_paste": can_edit_rows,
+            "can_edit_structure": can_edit_structure,
+            "can_create_columns": can_edit_structure,
+            "can_update_columns": can_edit_structure,
+            "can_delete_columns": can_edit_structure,
+            "can_reorder_columns": can_edit_structure,
+            "can_manage_formulas": can_edit_structure,
+            "can_manage_aggregations": can_edit_structure,
+            "can_delete_table": can_edit_structure,
+            "can_filter": can_view,
+            "can_sort": can_view,
+            "can_search": can_view,
+            "can_view_aggregations": can_view,
+            "can_manage_preferences": can_view,
         }

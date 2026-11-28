@@ -6,20 +6,24 @@ from django.db.models.deletion import ProtectedError
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
+from campaignflow.content.calendar import CalendarPeriod, CalendarCalculator, CalendarConflictDetector
 from campaignflow.content.constants import (
     DEFAULT_CONTENT_PLATFORMS, DEFAULT_CONTENT_FORMATS,
     CONTENT_STATUS_TRANSITIONS, EDITABLE_CONTENT_STATUSES,
-    PUBLICATION_DATE_REQUIRED_STATUSES, MAX_BULK_RESCHEDULE_ITEMS, MAX_POSTING_PLAN_BULK_ITEMS,
+    PUBLICATION_DATE_REQUIRED_STATUSES, MAX_BULK_RESCHEDULE_ITEMS,
+    MAX_POSTING_PLAN_BULK_ITEMS,
 )
-from campaignflow.content.enums import ContentStatus
+from campaignflow.content.enums import ContentStatus, CalendarView
 from campaignflow.content.exceptions import PostingPlanConflict
 from campaignflow.content.models import (
-    ContentItem, ContentStatusHistory, ContentPlatform, ContentFormat, PostingPlanPreference,
+    ContentItem, ContentStatusHistory, ContentPlatform,
+    ContentFormat, PostingPlanPreference,
 )
 from campaignflow.content.permissions import ContentPermission
-from campaignflow.content.posting_play import PostingPlanColumns, PostingPlanPreferences
+from campaignflow.content.posting_plan import PostingPlanColumns, PostingPlanPreferences
 from campaignflow.content.selectors import (
-    ContentSelector, ContentPlatformSelector, ContentFormatSelector, ContentCalendarSelector, PostingPlanSelector,
+    ContentSelector, ContentPlatformSelector, ContentFormatSelector,
+    ContentCalendarSelector, PostingPlanSelector,
 )
 
 
@@ -37,17 +41,21 @@ class ContentDefaultsService:
     @staticmethod
     @transaction.atomic
     def initialize_workspace(*, workspace):
-        for code, name in DEFAULT_CONTENT_PLATFORMS.items():
-            ContentPlatform.objects.get_or_create(
-                workspace=workspace, code=code,
-                defaults={"name": name, "is_default": True},
-            )
+        ContentPlatform.objects.bulk_create(
+            [
+                ContentPlatform(workspace=workspace, code=code, name=name, is_default=True)
+                for code, name in DEFAULT_CONTENT_PLATFORMS.items()
+            ],
+            ignore_conflicts=True,
+        )
 
-        for code, name in DEFAULT_CONTENT_FORMATS.items():
-            ContentFormat.objects.get_or_create(
-                workspace=workspace, code=code,
-                defaults={"name": name, "is_default": True},
-            )
+        ContentFormat.objects.bulk_create(
+            [
+                ContentFormat(workspace=workspace, code=code, name=name, is_default=True)
+                for code, name in DEFAULT_CONTENT_FORMATS.items()
+            ],
+            ignore_conflicts=True,
+        )
 
 
 class ContentService:
@@ -84,16 +92,12 @@ class ContentService:
 
     @staticmethod
     def get_content_item(*, workspace, content_id, include_archived=False, lock=False):
-        if lock:
-            content_item = ContentSelector.get_locked_content(
-                workspace=workspace, content_id=content_id,
-                include_archived=include_archived,
-            )
-        else:
-            content_item = ContentSelector.get_by_id(
-                workspace=workspace, content_id=content_id,
-                include_archived=include_archived,
-            )
+        selector = ContentSelector.get_locked_content if lock else ContentSelector.get_by_id
+
+        content_item = selector(
+            workspace=workspace, content_id=content_id,
+            include_archived=include_archived,
+        )
 
         if content_item is None:
             raise NotFound("Content item not found.")
@@ -153,13 +157,17 @@ class ContentService:
         return cleaned_data
 
     @staticmethod
+    def validate_publication_at(*, publication_at):
+        if publication_at is not None and timezone.is_naive(publication_at):
+            raise ValidationError({
+                "publication_at": "Publication date must include timezone information.",
+            })
+
+    @staticmethod
     def create_status_history(*, content_item, previous_status, new_status, user, comment=""):
         return ContentStatusHistory.objects.create(
-            content_item=content_item,
-            previous_status=previous_status,
-            new_status=new_status,
-            changed_by=user,
-            comment=comment,
+            content_item=content_item, previous_status=previous_status,
+            new_status=new_status, changed_by=user, comment=comment,
         )
 
     @classmethod
@@ -172,7 +180,9 @@ class ContentService:
 
         if campaign_id is not None:
             if filters.get("campaign_id") not in (None, campaign_id):
-                raise ValidationError({"campaign_id": "Campaign filter conflicts with the requested campaign."})
+                raise ValidationError({
+                    "campaign_id": "Campaign filter conflicts with the requested campaign.",
+                })
 
             filters["campaign_id"] = campaign_id
 
@@ -195,19 +205,19 @@ class ContentService:
         )
 
     @classmethod
-    @transaction.atomic
-    def create(cls, *, workspace_id, campaign_id, user, data):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+    def _create_content(cls, *, membership, campaign, user, data):
         ContentPermission.require_management(membership=membership)
 
-        workspace = membership.workspace
-        campaign = cls.get_campaign(workspace=workspace, campaign_id=campaign_id)
+        if campaign.workspace_id != membership.workspace_id or campaign.is_archived:
+            raise NotFound("Campaign not found.")
 
         data = dict(data)
         initial_status = data.pop("status", ContentStatus.DRAFT)
 
         if initial_status not in {ContentStatus.IDEA, ContentStatus.DRAFT}:
-            raise ValidationError({"status": "Content must initially be an idea or draft."})
+            raise ValidationError({
+                "status": "Content must initially be an idea or draft.",
+            })
 
         cls.validate_fields(data=data)
 
@@ -220,7 +230,11 @@ class ContentService:
                 for field in sorted(missing_fields)
             })
 
-        data = cls.validate_references(workspace=workspace, campaign=campaign, data=data)
+        cls.validate_publication_at(publication_at=data.get("publication_at"))
+
+        data = cls.validate_references(
+            workspace=membership.workspace, campaign=campaign, data=data,
+        )
 
         content_item = ContentItem(
             campaign=campaign, created_by=user, updated_by=user,
@@ -239,13 +253,18 @@ class ContentService:
 
     @classmethod
     @transaction.atomic
-    def update(cls, *, workspace_id, content_id, user, data):
+    def create(cls, *, workspace_id, campaign_id, user, data):
         membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        ContentPermission.require_management(membership=membership)
 
-        content_item = cls.get_content_item(
-            workspace=membership.workspace, content_id=content_id, lock=True,
+        campaign = cls.get_campaign(
+            workspace=membership.workspace, campaign_id=campaign_id,
         )
 
+        return cls._create_content(membership=membership, campaign=campaign, user=user, data=data,)
+
+    @classmethod
+    def _update_content(cls, *, membership, content_item, user, data):
         ContentPermission.require_edit(membership=membership, content_item=content_item)
 
         if content_item.status not in EDITABLE_CONTENT_STATUSES:
@@ -260,6 +279,9 @@ class ContentService:
 
             if restricted_fields:
                 raise PermissionDenied("You cannot modify content assignment or publication settings.")
+
+        if "publication_at" in data:
+            cls.validate_publication_at(publication_at=data["publication_at"])
 
         data = cls.validate_references(
             workspace=membership.workspace, campaign=content_item.campaign, data=data,
@@ -286,13 +308,17 @@ class ContentService:
 
     @classmethod
     @transaction.atomic
-    def change_status(cls, *, workspace_id, content_id, user, new_status, comment=""):
+    def update(cls, *, workspace_id, content_id, user, data):
         membership = cls.get_membership(workspace_id=workspace_id, user=user)
 
         content_item = cls.get_content_item(
             workspace=membership.workspace, content_id=content_id, lock=True,
         )
 
+        return cls._update_content(membership=membership, content_item=content_item, user=user, data=data,)
+
+    @classmethod
+    def _change_status(cls, *, membership, content_item, user, new_status, comment=""):
         ContentPermission.require_status_change(
             membership=membership, content_item=content_item, new_status=new_status,
         )
@@ -335,6 +361,20 @@ class ContentService:
 
     @classmethod
     @transaction.atomic
+    def change_status(cls, *, workspace_id, content_id, user, new_status, comment=""):
+        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+
+        content_item = cls.get_content_item(
+            workspace=membership.workspace, content_id=content_id, lock=True,
+        )
+
+        return cls._change_status(
+            membership=membership, content_item=content_item,
+            user=user, new_status=new_status, comment=comment,
+        )
+
+    @classmethod
+    @transaction.atomic
     def archive(cls, *, workspace_id, content_id, user):
         membership = cls.get_membership(workspace_id=workspace_id, user=user)
         ContentPermission.require_management(membership=membership)
@@ -347,6 +387,8 @@ class ContentService:
         if content_item.is_archived:
             return content_item
 
+        ContentPermission.require_active_content(membership=membership, content_item=content_item,)
+
         content_item.is_archived = True
         content_item.archived_at = timezone.now()
         content_item.updated_by = user
@@ -358,6 +400,25 @@ class ContentService:
         return content_item
 
     @classmethod
+    def _duplicate_content(cls, *, membership, original, campaign, user, data=None):
+        ContentPermission.require_management(membership=membership)
+        ContentPermission.require_active_content(membership=membership, content_item=original,)
+
+        duplicate_data = {
+            field: deepcopy(getattr(original, field))
+            for field in cls.DUPLICATE_FIELDS
+        }
+
+        duplicate_data["title"] = f"{original.title[:248]} (Copy)"
+        duplicate_data.update(data or {})
+        duplicate_data["status"] = ContentStatus.DRAFT
+
+        return cls._create_content(
+            membership=membership, campaign=campaign,
+            user=user, data=duplicate_data,
+        )
+
+    @classmethod
     @transaction.atomic
     def duplicate(cls, *, workspace_id, content_id, user, title=None):
         membership = cls.get_membership(workspace_id=workspace_id, user=user)
@@ -367,17 +428,11 @@ class ContentService:
             workspace=membership.workspace, content_id=content_id, lock=True,
         )
 
-        data = {
-            field: deepcopy(getattr(original, field))
-            for field in cls.DUPLICATE_FIELDS
-        }
+        data = {"title": title} if title else {}
 
-        data["title"] = title or f"{original.title[:248]} (Copy)"
-        data["status"] = ContentStatus.DRAFT
-
-        return cls.create(
-            workspace_id=workspace_id, campaign_id=original.campaign_id,
-            user=user, data=data,
+        return cls._duplicate_content(
+            membership=membership, original=original,
+            campaign=original.campaign, user=user, data=data,
         )
 
     @classmethod
@@ -399,15 +454,20 @@ class ContentDefinitionService:
         model = cls.MODEL_MAP.get(definition_type)
 
         if model is None:
-            raise ValueError("Unknown content definition type.")
+            raise ValidationError({"definition_type": "Unknown content definition type."})
 
         return model
 
     @classmethod
-    def get_definition(cls, *, workspace, definition_type, definition_id):
+    def get_definition(cls, *, workspace, definition_type, definition_id, lock=False):
         model = cls.get_model(definition_type=definition_type)
 
-        definition = model.objects.filter(id=definition_id, workspace=workspace).first()
+        queryset = model.objects.filter(id=definition_id, workspace=workspace)
+
+        if lock:
+            queryset = queryset.select_for_update()
+
+        definition = queryset.first()
 
         if definition is None:
             raise NotFound("Content definition not found.")
@@ -419,9 +479,12 @@ class ContentDefinitionService:
         membership = ContentPermission.get_membership(workspace_id=workspace_id, user=user)
         ContentPermission.require_view(membership=membership)
 
-        model = cls.get_model(definition_type=definition_type)
+        cls.get_model(definition_type=definition_type)
 
-        return model.objects.filter(workspace=membership.workspace).order_by("name", "id")
+        if definition_type == "platform":
+            return ContentPlatformSelector.get_platforms(workspace=membership.workspace)
+
+        return ContentFormatSelector.get_formats(workspace=membership.workspace)
 
     @classmethod
     @transaction.atomic
@@ -432,8 +495,8 @@ class ContentDefinitionService:
         model = cls.get_model(definition_type=definition_type)
 
         definition = model(
-            workspace=membership.workspace, code=data["code"].lower(),
-            name=data["name"], is_default=False,
+            workspace=membership.workspace, code=data["code"].strip().lower(),
+            name=data["name"].strip(), is_default=False,
         )
 
         validate_content_model(definition)
@@ -442,7 +505,9 @@ class ContentDefinitionService:
             with transaction.atomic():
                 definition.save()
         except IntegrityError as exc:
-            raise ValidationError({"code": "This code already exists in the workspace."}) from exc
+            raise ValidationError({
+                "code": "This code already exists in the workspace.",
+            }) from exc
 
         return definition
 
@@ -454,11 +519,13 @@ class ContentDefinitionService:
 
         definition = cls.get_definition(
             workspace=membership.workspace, definition_type=definition_type,
-            definition_id=definition_id,
+            definition_id=definition_id, lock=True,
         )
 
         if definition.is_default:
-            raise ValidationError({"definition": "Default definitions cannot be modified."})
+            raise ValidationError({
+                "definition": "Default definitions cannot be modified.",
+            })
 
         update_fields = []
 
@@ -466,7 +533,10 @@ class ContentDefinitionService:
             if field not in data:
                 continue
 
-            value = data[field].lower() if field == "code" else data[field]
+            value = data[field].strip()
+
+            if field == "code":
+                value = value.lower()
 
             if getattr(definition, field) != value:
                 setattr(definition, field, value)
@@ -493,7 +563,7 @@ class ContentDefinitionService:
 
         definition = cls.get_definition(
             workspace=membership.workspace, definition_type=definition_type,
-            definition_id=definition_id,
+            definition_id=definition_id, lock=True,
         )
 
         if definition.is_default:
@@ -525,8 +595,6 @@ class ContentCalendarService:
         filters = dict(filters or {})
 
         if campaign_id is not None:
-            ContentService.get_campaign(workspace=workspace, campaign_id=campaign_id)
-
             requested_campaigns = filters.get("campaign_ids")
 
             if requested_campaigns and set(requested_campaigns) != {campaign_id}:
@@ -536,16 +604,17 @@ class ContentCalendarService:
 
             filters["campaign_ids"] = [campaign_id]
 
+        for selected_campaign_id in set(filters.get("campaign_ids") or []):
+            ContentService.get_campaign(workspace=workspace, campaign_id=selected_campaign_id,)
+
         return filters
 
     @staticmethod
     def get_period(*, workspace, filters):
         return CalendarPeriod.resolve(
-            workspace=workspace,
-            view=filters.get("view", CalendarView.MONTH),
+            workspace=workspace, view=filters.get("view", CalendarView.MONTH),
             reference_date=filters.get("reference_date"),
-            date_from=filters.get("date_from"),
-            date_to=filters.get("date_to"),
+            date_from=filters.get("date_from"), date_to=filters.get("date_to"),
         )
 
     @staticmethod
@@ -580,11 +649,9 @@ class ContentCalendarService:
 
         period = cls.get_period(workspace=workspace, filters=filters)
 
-        content_items = list(
-            ContentCalendarSelector.get_calendar_events(
-                workspace=workspace, period=period, filters=filters,
-            )
-        )
+        content_items = list(ContentCalendarSelector.get_calendar_events(
+            workspace=workspace, period=period, filters=filters,
+        ))
 
         unscheduled_count = ContentCalendarSelector.get_unscheduled_count(
             workspace=workspace, filters=filters,
@@ -592,29 +659,21 @@ class ContentCalendarService:
 
         now = timezone.now()
 
-        days = CalendarCalculator.group_by_date(
-            content_items=content_items, period=period,
-        )
-
-        summary = CalendarCalculator.get_summary(
-            content_items=content_items,
-            period=period,
-            unscheduled_count=unscheduled_count,
-            now=now,
-        )
-
-        conflicts = cls.get_visible_conflicts(
-            workspace=workspace, period=period, content_items=content_items,
-        )
-
         return {
             "workspace_id": workspace.id,
             "campaign_id": campaign_id,
             "period": period,
             "navigation": CalendarPeriod.get_navigation(period=period),
-            "summary": summary,
-            "days": days,
-            "conflicts": conflicts,
+            "summary": CalendarCalculator.get_summary(
+                content_items=content_items, period=period,
+                unscheduled_count=unscheduled_count, now=now,
+            ),
+            "days": CalendarCalculator.group_by_date(
+                content_items=content_items, period=period,
+            ),
+            "conflicts": cls.get_visible_conflicts(
+                workspace=workspace, period=period, content_items=content_items,
+            ),
             "membership": membership,
         }
 
@@ -626,11 +685,9 @@ class ContentCalendarService:
         filters = cls.prepare_filters(workspace=workspace, filters=filters)
         period = cls.get_period(workspace=workspace, filters=filters)
 
-        content_items = list(
-            ContentCalendarSelector.get_calendar_events(
-                workspace=workspace, period=period, filters=filters,
-            )
-        )
+        content_items = list(ContentCalendarSelector.get_calendar_events(
+            workspace=workspace, period=period, filters=filters,
+        ))
 
         unscheduled_count = ContentCalendarSelector.get_unscheduled_count(
             workspace=workspace, filters=filters,
@@ -640,10 +697,8 @@ class ContentCalendarService:
             "workspace_id": workspace.id,
             "period": period,
             "summary": CalendarCalculator.get_summary(
-                content_items=content_items,
-                period=period,
-                unscheduled_count=unscheduled_count,
-                now=timezone.now(),
+                content_items=content_items, period=period,
+                unscheduled_count=unscheduled_count, now=timezone.now(),
             ),
         }
 
@@ -668,11 +723,9 @@ class ContentCalendarService:
         filters = cls.prepare_filters(workspace=workspace, filters=filters)
         period = cls.get_period(workspace=workspace, filters=filters)
 
-        content_items = list(
-            ContentCalendarSelector.get_calendar_events(
-                workspace=workspace, period=period, filters=filters,
-            )
-        )
+        content_items = list(ContentCalendarSelector.get_calendar_events(
+            workspace=workspace, period=period, filters=filters,
+        ))
 
         conflicts = cls.get_visible_conflicts(
             workspace=workspace, period=period, content_items=content_items,
@@ -685,26 +738,32 @@ class ContentCalendarService:
             "conflicts": conflicts,
         }
 
+    @staticmethod
+    def _reschedule_content(*, membership, content_item, user, publication_at):
+        ContentPermission.require_reschedule(
+            membership=membership, content_item=content_item,
+        )
+
+        ContentService.validate_publication_at(publication_at=publication_at)
+
+        return ContentService._update_content(
+            membership=membership, content_item=content_item,
+            user=user, data={"publication_at": publication_at},
+        )
+
     @classmethod
     @transaction.atomic
     def reschedule(cls, *, workspace_id, content_id, user, publication_at):
         membership = cls.get_membership(workspace_id=workspace_id, user=user)
         ContentPermission.require_management(membership=membership)
 
-        content_item = ContentService.get_content_item(workspace=membership.workspace, content_id=content_id, lock=True,)
+        content_item = ContentService.get_content_item(
+            workspace=membership.workspace, content_id=content_id, lock=True,
+        )
 
-        ContentPermission.require_reschedule(membership=membership, content_item=content_item,)
-
-        if publication_at is not None and timezone.is_naive(publication_at):
-            raise ValidationError({
-                "publication_at": "Publication date must include timezone information.",
-            })
-
-        updated_item = ContentService.update(
-            workspace_id=workspace_id,
-            content_id=content_id,
-            user=user,
-            data={"publication_at": publication_at},
+        updated_item = cls._reschedule_content(
+            membership=membership, content_item=content_item,
+            user=user, publication_at=publication_at,
         )
 
         return updated_item, membership
@@ -728,7 +787,9 @@ class ContentCalendarService:
         if len(content_ids) != len(set(content_ids)):
             raise ValidationError({"items": "Duplicate content IDs are not allowed."})
 
-        content_items = ContentCalendarSelector.get_locked_content_items(workspace=membership.workspace, content_ids=content_ids,)
+        content_items = ContentCalendarSelector.get_locked_content_items(
+            workspace=membership.workspace, content_ids=content_ids,
+        )
 
         content_map = {item.id: item for item in content_items}
 
@@ -737,16 +798,12 @@ class ContentCalendarService:
 
         for item in items:
             content_item = content_map[item["content_id"]]
-            publication_at = item["publication_at"]
 
             ContentPermission.require_reschedule(
                 membership=membership, content_item=content_item,
             )
 
-            if publication_at is not None and timezone.is_naive(publication_at):
-                raise ValidationError({
-                    "publication_at": "Publication date must include timezone information.",
-                })
+            ContentService.validate_publication_at(publication_at=item["publication_at"],)
 
         updated_items = []
         changed_count = 0
@@ -759,11 +816,9 @@ class ContentCalendarService:
                 updated_items.append(content_item)
                 continue
 
-            updated_item = ContentService.update(
-                workspace_id=workspace_id,
-                content_id=content_item.id,
-                user=user,
-                data={"publication_at": publication_at},
+            updated_item = cls._reschedule_content(
+                membership=membership, content_item=content_item,
+                user=user, publication_at=publication_at,
             )
 
             updated_items.append(updated_item)
@@ -781,10 +836,7 @@ class PostingPlanService:
 
     @staticmethod
     def get_membership(*, workspace_id, user):
-        membership = ContentPermission.get_membership(
-            workspace_id=workspace_id, user=user,
-        )
-
+        membership = ContentPermission.get_membership(workspace_id=workspace_id, user=user)
         ContentPermission.require_view(membership=membership)
 
         return membership
@@ -794,20 +846,11 @@ class PostingPlanService:
         membership = cls.get_membership(workspace_id=workspace_id, user=user)
 
         filters = ContentCalendarService.prepare_filters(
-            workspace=membership.workspace,
-            filters=filters,
-            campaign_id=campaign_id,
+            workspace=membership.workspace, filters=filters, campaign_id=campaign_id,
         )
 
-        for selected_campaign_id in filters.get("campaign_ids", []):
-            ContentService.get_campaign(
-                workspace=membership.workspace,
-                campaign_id=selected_campaign_id,
-            )
-
         queryset = PostingPlanSelector.get_queryset(
-            workspace=membership.workspace,
-            filters=filters,
+            workspace=membership.workspace, filters=filters,
         )
 
         return queryset, membership
@@ -815,10 +858,8 @@ class PostingPlanService:
     @classmethod
     def get_summary(cls, *, workspace_id, user, filters=None, campaign_id=None):
         queryset, membership = cls.get_list(
-            workspace_id=workspace_id,
-            user=user,
-            filters=filters,
-            campaign_id=campaign_id,
+            workspace_id=workspace_id, user=user,
+            filters=filters, campaign_id=campaign_id,
         )
 
         return {
@@ -844,9 +885,95 @@ class PostingPlanService:
 
         if content_item.updated_at != expected_updated_at:
             raise PostingPlanConflict(
-                content_id=content_item.id,
-                updated_at=content_item.updated_at,
+                content_id=content_item.id, updated_at=content_item.updated_at,
             )
+
+    @classmethod
+    def _validate_update(cls, *, membership, content_item, data):
+        changes = dict(data)
+
+        expected_updated_at = changes.pop("expected_updated_at", None)
+        new_status = changes.pop("status", None)
+        status_comment = changes.pop("status_comment", "")
+
+        ContentPermission.require_active_content(
+            membership=membership, content_item=content_item,
+        )
+
+        if not changes and new_status is None:
+            raise ValidationError("At least one editable field is required.")
+
+        if status_comment and new_status is None:
+            raise ValidationError({
+                "status_comment": "A status is required when providing a status comment.",
+            })
+
+        if changes:
+            ContentPermission.require_edit(
+                membership=membership, content_item=content_item,
+            )
+
+            ContentService.validate_fields(data=changes)
+
+            if content_item.status not in EDITABLE_CONTENT_STATUSES:
+                raise ValidationError({
+                    "status": "Content cannot be edited in its current status.",
+                })
+
+            if not ContentPermission.is_management(membership=membership):
+                if set(changes) & ContentService.MEMBER_RESTRICTED_FIELDS:
+                    raise PermissionDenied(
+                        "You cannot modify content assignment or publication settings."
+                    )
+
+        if new_status is not None:
+            ContentPermission.require_status_change(membership=membership, content_item=content_item, new_status=new_status,)
+
+            allowed_transitions = CONTENT_STATUS_TRANSITIONS.get(content_item.status, set(),)
+
+            if new_status != content_item.status and new_status not in allowed_transitions:
+                raise ValidationError({
+                    "status": f"Transition from {content_item.status} to {new_status} is not allowed.",
+                })
+
+        if "publication_at" in changes:
+            ContentPermission.require_reschedule(membership=membership, content_item=content_item,)
+
+            ContentService.validate_publication_at(publication_at=changes["publication_at"],)
+
+        cls.validate_version(
+            content_item=content_item, expected_updated_at=expected_updated_at,
+        )
+
+        final_status = new_status if new_status is not None else content_item.status
+        final_publication_at = changes.get("publication_at", content_item.publication_at)
+
+        if final_status in PUBLICATION_DATE_REQUIRED_STATUSES and final_publication_at is None:
+            raise ValidationError({
+                "publication_at": "Publication date is required for this status.",
+            })
+
+        return changes, new_status, status_comment
+
+    @classmethod
+    def _update_content(cls, *, membership, content_item, user, data):
+        changes, new_status, status_comment = cls._validate_update(
+            membership=membership, content_item=content_item, data=data,
+        )
+
+        if changes:
+            content_item = ContentService._update_content(
+                membership=membership, content_item=content_item,
+                user=user, data=changes,
+            )
+
+        if new_status is not None:
+            content_item = ContentService._change_status(
+                membership=membership, content_item=content_item,
+                user=user, new_status=new_status, comment=status_comment,
+            )
+
+        return content_item
 
     @classmethod
     @transaction.atomic
@@ -854,66 +981,12 @@ class PostingPlanService:
         membership = cls.get_membership(workspace_id=workspace_id, user=user)
 
         content_item = ContentService.get_content_item(
-            workspace=membership.workspace,
-            content_id=content_id,
-            lock=True,
+            workspace=membership.workspace, content_id=content_id, lock=True,
         )
 
-        data = dict(data)
-
-        expected_updated_at = data.pop("expected_updated_at", None)
-        new_status = data.pop("status", None)
-        status_comment = data.pop("status_comment", "")
-
-        if data:
-            ContentPermission.require_edit(
-                membership=membership, content_item=content_item,
-            )
-
-        if new_status is not None:
-            ContentPermission.require_status_change(
-                membership=membership,
-                content_item=content_item,
-                new_status=new_status,
-            )
-
-        cls.validate_version(
-            content_item=content_item,
-            expected_updated_at=expected_updated_at,
+        content_item = cls._update_content(
+            membership=membership, content_item=content_item, user=user, data=data,
         )
-
-        if not data and new_status is None:
-            raise ValidationError("At least one editable field is required.")
-
-        if "publication_at" in data:
-            ContentPermission.require_reschedule(
-                membership=membership,
-                content_item=content_item,
-            )
-
-            publication_at = data["publication_at"]
-
-            if publication_at is not None and timezone.is_naive(publication_at):
-                raise ValidationError({
-                    "publication_at": "Publication date must include timezone information.",
-                })
-
-        if data:
-            content_item = ContentService.update(
-                workspace_id=workspace_id,
-                content_id=content_id,
-                user=user,
-                data=data,
-            )
-
-        if new_status is not None:
-            content_item = ContentService.change_status(
-                workspace_id=workspace_id,
-                content_id=content_id,
-                user=user,
-                new_status=new_status,
-                comment=status_comment,
-            )
 
         return content_item, membership
 
@@ -944,21 +1017,28 @@ class PostingPlanService:
             })
 
         locked_items = ContentCalendarSelector.get_locked_content_items(
-            workspace=membership.workspace,
-            content_ids=content_ids,
+            workspace=membership.workspace, content_ids=content_ids,
         )
 
-        if len(locked_items) != len(content_ids):
+        content_map = {item.id: item for item in locked_items}
+
+        if set(content_ids) != set(content_map):
             raise NotFound("One or more content items were not found.")
+
+        for item in items:
+            cls._validate_update(
+                membership=membership,
+                content_item=content_map[item["content_id"]],
+                data=item["changes"],
+            )
 
         updated_items = []
 
         for item in items:
-            updated_item, _ = cls.update(
-                workspace_id=workspace_id,
-                content_id=item["content_id"],
-                user=user,
-                data=item["changes"],
+            updated_item = cls._update_content(
+                membership=membership,
+                content_item=content_map[item["content_id"]],
+                user=user, data=item["changes"],
             )
 
             updated_items.append(updated_item)
@@ -980,17 +1060,25 @@ class PostingPlanService:
 
         cls.validate_bulk_items(items=items)
 
+        campaigns = {}
+
+        for item in items:
+            campaign_id = item["campaign_id"]
+
+            if campaign_id not in campaigns:
+                campaigns[campaign_id] = ContentService.get_campaign(
+                    workspace=membership.workspace, campaign_id=campaign_id,
+                )
+
         created_items = []
 
         for item in items:
             data = dict(item)
             campaign_id = data.pop("campaign_id")
 
-            content_item = ContentService.create(
-                workspace_id=workspace_id,
-                campaign_id=campaign_id,
-                user=user,
-                data=data,
+            content_item = ContentService._create_content(
+                membership=membership, campaign=campaigns[campaign_id],
+                user=user, data=data,
             )
 
             created_items.append(content_item)
@@ -1025,37 +1113,21 @@ class PostingPlanService:
             })
 
         original = ContentService.get_content_item(
-            workspace=membership.workspace,
-            content_id=content_id,
-            lock=True,
+            workspace=membership.workspace, content_id=content_id, lock=True,
         )
-
-        if not set(data) - {"title"}:
-            duplicate = ContentService.duplicate(
-                workspace_id=workspace_id,
-                content_id=content_id,
-                user=user,
-                title=data.get("title"),
-            )
-
-            return duplicate, membership
 
         campaign_id = data.pop("campaign_id", original.campaign_id)
 
-        duplicate_data = {
-            field: deepcopy(getattr(original, field))
-            for field in ContentService.DUPLICATE_FIELDS
-        }
+        if campaign_id == original.campaign_id:
+            campaign = original.campaign
+        else:
+            campaign = ContentService.get_campaign(
+                workspace=membership.workspace, campaign_id=campaign_id,
+            )
 
-        duplicate_data["title"] = f"{original.title[:248]} (Copy)"
-        duplicate_data.update(data)
-        duplicate_data["status"] = ContentStatus.DRAFT
-
-        duplicate = ContentService.create(
-            workspace_id=workspace_id,
-            campaign_id=campaign_id,
-            user=user,
-            data=duplicate_data,
+        duplicate = ContentService._duplicate_content(
+            membership=membership, original=original,
+            campaign=campaign, user=user, data=data,
         )
 
         return duplicate, membership
@@ -1064,10 +1136,9 @@ class PostingPlanService:
     def get_preferences(cls, *, workspace_id, user):
         membership = cls.get_membership(workspace_id=workspace_id, user=user)
 
-        preference = PostingPlanPreference.objects.filter(
-            workspace=membership.workspace,
-            user=user,
-        ).first()
+        preference = PostingPlanSelector.get_preference(
+            workspace=membership.workspace, user=user,
+        )
 
         return PostingPlanPreferences.serialize(preference=preference)
 
@@ -1076,14 +1147,8 @@ class PostingPlanService:
     def update_preferences(cls, *, workspace_id, user, data):
         membership = cls.get_membership(workspace_id=workspace_id, user=user)
 
-        preference, _ = PostingPlanPreference.objects.select_for_update().get_or_create(
-            workspace=membership.workspace,
-            user=user,
-            defaults=PostingPlanPreferences.get_defaults(),
-        )
-
-        allowed_fields = set(PostingPlanPreferences.get_defaults())
-        unknown_fields = set(data) - allowed_fields
+        defaults = PostingPlanPreferences.get_defaults()
+        unknown_fields = set(data) - set(defaults)
 
         if unknown_fields:
             raise ValidationError({
@@ -1091,16 +1156,24 @@ class PostingPlanService:
                 for field in sorted(unknown_fields)
             })
 
+        if not data:
+            return cls.get_preferences(workspace_id=workspace_id, user=user)
+
+        preference, _ = PostingPlanPreference.objects.select_for_update().get_or_create(
+            workspace=membership.workspace, user=user, defaults=defaults,
+        )
+
         update_fields = []
 
         for field, value in data.items():
             if getattr(preference, field) == value:
                 continue
 
-            setattr(preference, field, value)
+            setattr(preference, field, deepcopy(value))
             update_fields.append(field)
 
         if update_fields:
+            validate_content_model(preference)
             preference.save(update_fields=[*update_fields, "updated_at"])
 
         return PostingPlanPreferences.serialize(preference=preference)
@@ -1110,9 +1183,6 @@ class PostingPlanService:
     def reset_preferences(cls, *, workspace_id, user):
         membership = cls.get_membership(workspace_id=workspace_id, user=user)
 
-        PostingPlanPreference.objects.filter(
-            workspace=membership.workspace,
-            user=user,
-        ).delete()
+        PostingPlanPreference.objects.filter(workspace=membership.workspace, user=user,).delete()
 
         return PostingPlanPreferences.serialize(preference=None)

@@ -1,4 +1,5 @@
 import uuid
+from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -22,6 +23,7 @@ class Campaign(models.Model):
         on_delete=models.CASCADE,
         related_name="campaigns",
     )
+    client = models.ForeignKey("clients.Client", on_delete=models.RESTRICT, related_name="campaigns", null=True, blank=True)
     name = models.CharField(max_length=255)
     description = models.TextField(blank=True)
     goal = models.TextField(blank=True)
@@ -52,8 +54,9 @@ class Campaign(models.Model):
     class Meta:
         ordering = ["-created_at"]
         indexes = [
-            models.Index(fields=["workspace", "status"]),
-            models.Index(fields=["workspace", "created_at"]),
+            models.Index(fields=["workspace", "is_archived", "status"]),
+            models.Index(fields=["workspace", "is_archived", "created_at", "id"]),
+            models.Index(fields=["workspace", "client", "is_archived"]),
             models.Index(fields=["workspace", "launch_at"], name="campaign_ws_launch_idx",),
         ]
 
@@ -61,12 +64,14 @@ class Campaign(models.Model):
         super().clean()
 
         errors = {}
+        if self.client_id and self.client.workspace_id != self.workspace_id:
+            errors["client"] = "Client must belong to the campaign workspace."
 
         if (self.starts_on and self.ends_on and self.starts_on > self.ends_on):
             errors["ends_on"] = ("End date must be on or after start date.")
 
         if self.launch_at is not None:
-            launch_date = (timezone.localtime(self.launch_at).date() if timezone.is_aware(self.launch_at) else self.launch_at.date())
+            launch_date = (timezone.localtime(self.launch_at, ZoneInfo(self.workspace.timezone)).date() if timezone.is_aware(self.launch_at) else self.launch_at.date())
 
             if self.starts_on and launch_date < self.starts_on:
                 errors["launch_at"] = ("Launch date cannot be before campaign start date.")

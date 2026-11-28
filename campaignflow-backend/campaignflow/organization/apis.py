@@ -1,7 +1,7 @@
 from decimal import Decimal
 
 from rest_framework import serializers, status
-from rest_framework.exceptions import NotFound
+from rest_framework.exceptions import NotFound, PermissionDenied
 from rest_framework.response import Response
 
 from campaignflow.core.apis import PrivateApi
@@ -116,7 +116,6 @@ class WorkspaceInvitationListCreateApi(PrivateApi):
             raise NotFound("Workspace not found.")
 
         if membership.role != WorkspaceMember.Role.ADMIN:
-            from rest_framework.exceptions import PermissionDenied
             raise PermissionDenied("Only workspace admins can manage invitations.")
 
         return membership.workspace
@@ -663,6 +662,13 @@ class IndividualWorkloadFilterSerializer(serializers.Serializer):
         return super().to_internal_value(data)
 
 
+    def validate(self, attrs):
+        start_date, end_date = attrs.get("start_date"), attrs.get("end_date")
+        if start_date is not None and end_date is not None and start_date > end_date:
+            raise serializers.ValidationError({"end_date": "End date must not precede start date."})
+        return attrs
+
+
 class WorkloadMetricsSerializer(serializers.Serializer):
     capacity_hours = serializers.DecimalField(max_digits=14, decimal_places=2)
     workload_hours = serializers.DecimalField(max_digits=14, decimal_places=2)
@@ -760,16 +766,9 @@ class WorkspaceWorkloadApi(PrivateApi):
         filters = WorkspaceWorkloadFilterSerializer(data=request.query_params.dict())
         filters.is_valid(raise_exception=True)
 
-        result = WorkspaceWorkloadService.get_workload(
-            workspace_id=workspace_id,
-            user=request.user,
-            filters=filters.validated_data,
-        )
+        result = WorkspaceWorkloadService.get_workload(workspace_id=workspace_id, user=request.user, filters=filters.validated_data,)
 
-        return Response(
-            WorkspaceWorkloadOutputSerializer(instance=result).data,
-            status=status.HTTP_200_OK,
-        )
+        return Response(WorkspaceWorkloadOutputSerializer(instance=result).data, status=status.HTTP_200_OK,)
 
 
 class IndividualWorkloadApi(PrivateApi):
@@ -785,7 +784,4 @@ class IndividualWorkloadApi(PrivateApi):
             filters=filters.validated_data,
         )
 
-        return Response(
-            IndividualWorkloadOutputSerializer(instance=result).data,
-            status=status.HTTP_200_OK,
-        )
+        return Response(IndividualWorkloadOutputSerializer(instance=result).data, status=status.HTTP_200_OK,)

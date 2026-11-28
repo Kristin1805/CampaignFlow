@@ -19,8 +19,6 @@ from .tasks import send_workspace_invitation_email
 from .validators import validate_time_off_dates
 from .workload import WorkloadCalculator
 from ..campaigns.models import Campaign
-from ..documents.services import DocumentTemplateDefaultsService
-from ..optimizer.selectors import OptimizerSelector
 from ..tasks.selectors import TaskWorkloadSelector
 
 
@@ -108,7 +106,9 @@ def workspace_create(*, created_by, name: str, **extra_fields) -> Workspace:
     member = WorkspaceMember(workspace=workspace, user=created_by, role=WorkspaceMember.Role.ADMIN)
     member.full_clean()
     member.save()
-    DocumentTemplateDefaultsService.initialize_workspace(workspace=workspace,)
+    from ..documents.services import DocumentTemplateDefaultsService
+
+    DocumentTemplateDefaultsService.initialize_workspace(workspace=workspace)
     return workspace
 
 
@@ -465,6 +465,37 @@ class WorkspaceWorkloadService:
     MAX_PERIOD_DAYS = 90
     DEFAULT_PERIOD_DAYS = 7
     DEFAULT_DAY_START = time(9, 0)
+
+    @staticmethod
+    def calculate_member_workload(*, capacity, assigned_hours, active_tasks_count):
+        available = Decimal(str(capacity["total_available_hours"]))
+        assigned = Decimal(str(assigned_hours))
+        return {
+            "workspace_member_id": capacity["workspace_member_id"], "user_id": capacity["user_id"],
+            "start_date": capacity["start_date"], "end_date": capacity["end_date"],
+            "available_hours": available, "assigned_hours": assigned,
+            "remaining_hours": available - assigned,
+            "utilization_percentage": WorkloadCalculator.get_utilization(capacity=available, workload=assigned),
+            "is_overloaded": assigned > available, "active_tasks_count": active_tasks_count,
+        }
+
+    @classmethod
+    def calculate_team_workload(cls, *, workspace_id, member_capacities, task_totals, start_date, end_date):
+        members = []
+        for capacity in member_capacities:
+            totals = task_totals.get(capacity["workspace_member_id"], {})
+            members.append(cls.calculate_member_workload(capacity=capacity, assigned_hours=totals.get("assigned_hours", Decimal("0")), active_tasks_count=totals.get("active_tasks_count", 0)))
+        available = sum((member["available_hours"] for member in members), Decimal("0"))
+        assigned = sum((member["assigned_hours"] for member in members), Decimal("0"))
+        overloaded = sum(member["is_overloaded"] for member in members)
+        return {
+            "workspace_id": workspace_id, "start_date": start_date, "end_date": end_date,
+            "total_members": len(members), "available_hours": available, "assigned_hours": assigned,
+            "remaining_hours": available - assigned,
+            "utilization_percentage": WorkloadCalculator.get_utilization(capacity=available, workload=assigned),
+            "is_overloaded": bool(overloaded), "overloaded_members_count": overloaded,
+            "active_tasks_count": sum(member["active_tasks_count"] for member in members), "members": members,
+        }
 
     @staticmethod
     def get_workspace(*, workspace_id, user):

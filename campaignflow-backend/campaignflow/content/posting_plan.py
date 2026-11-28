@@ -1,3 +1,4 @@
+from copy import deepcopy
 from datetime import timedelta
 from zoneinfo import ZoneInfo
 
@@ -72,12 +73,12 @@ class PostingPlanPreferences:
             }
 
         return {
-            "visible_columns": preference.visible_columns,
-            "column_order": preference.column_order,
-            "column_widths": preference.column_widths,
+            "visible_columns": list(preference.visible_columns),
+            "column_order": list(preference.column_order),
+            "column_widths": dict(preference.column_widths),
             "default_ordering": preference.default_ordering,
             "default_grouping": preference.default_grouping,
-            "default_filters": preference.default_filters,
+            "default_filters": deepcopy(preference.default_filters),
             "is_customized": True,
             "updated_at": preference.updated_at,
         }
@@ -85,8 +86,14 @@ class PostingPlanPreferences:
 
 class PostingPlanGroupingCalculator:
 
-    @staticmethod
-    def get_group(*, content_item, grouping, timezone_name):
+    DATE_GROUPINGS = {
+        PostingPlanGrouping.DATE,
+        PostingPlanGrouping.WEEK,
+        PostingPlanGrouping.MONTH,
+    }
+
+    @classmethod
+    def get_group(cls, *, content_item, grouping, timezone_name):
         if grouping == PostingPlanGrouping.NONE:
             return None
 
@@ -116,15 +123,24 @@ class PostingPlanGroupingCalculator:
 
         if grouping == PostingPlanGrouping.ASSIGNEE:
             if content_item.assignee_id is None:
-                return {"key": "unassigned", "label": "Unassigned"}
+                return {
+                    "key": "unassigned",
+                    "label": "Unassigned",
+                }
 
             return {
                 "key": str(content_item.assignee_id),
                 "label": content_item.assignee.user.email,
             }
 
+        if grouping not in cls.DATE_GROUPINGS:
+            return None
+
         if content_item.publication_at is None:
-            return {"key": "unscheduled", "label": "Unscheduled"}
+            return {
+                "key": "unscheduled",
+                "label": "Unscheduled",
+            }
 
         local_date = content_item.publication_at.astimezone(
             ZoneInfo(timezone_name),
@@ -147,14 +163,14 @@ class PostingPlanGroupingCalculator:
 
         if grouping == PostingPlanGrouping.MONTH:
             return {
-                "key": local_date.strftime("%Y-%m"),
+                "key": f"{local_date.year:04d}-{local_date.month:02d}",
                 "label": local_date.strftime("%B %Y"),
             }
 
         return None
 
-    @classmethod
-    def group_rows(cls, *, rows):
+    @staticmethod
+    def group_rows(*, rows):
         groups = {}
 
         for row in rows:

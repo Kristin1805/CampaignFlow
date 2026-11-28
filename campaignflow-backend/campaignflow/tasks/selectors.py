@@ -17,6 +17,10 @@ from campaignflow.tasks.models import (
 
 class TaskSelector:
     @staticmethod
+    def get_reference_tasks(*, workspace_id, task_ids):
+        return Task.objects.filter(campaign__workspace_id=workspace_id, campaign__is_archived=False, id__in=task_ids)
+
+    @staticmethod
     def get_by_id(*, workspace, task_id):
         return (
             Task.objects.filter(
@@ -278,10 +282,11 @@ class TaskDependencySelector:
         )
 
     @staticmethod
-    def get_dependency(*, workspace, dependency_id):
+    def get_dependency(*, workspace, dependency_id, task_id=None):
         return (
             TaskDependency.objects.filter(
                 id=dependency_id,
+                **({"task_id": task_id} if task_id is not None else {}),
                 task__campaign__workspace=workspace,
                 task__campaign__is_archived=False,
             )
@@ -294,15 +299,7 @@ class TaskDependencySelector:
 
     @staticmethod
     def get_campaign_graph(*, workspace, campaign_id):
-        return (
-            TaskDependency.objects.filter(
-                task__campaign_id=campaign_id,
-                task__campaign__workspace=workspace,
-                task__campaign__is_archived=False,
-            )
-            .select_related("task","depends_on_task",)
-            .order_by("created_at", "id")
-        )
+        return TaskDependency.objects.filter(task__campaign_id=campaign_id, task__campaign__workspace=workspace, task__campaign__is_archived=False, depends_on_task__campaign_id=campaign_id).order_by().values_list("task_id", "depends_on_task_id")
 
 
 class TaskStatusSelector:
@@ -342,41 +339,34 @@ class TaskStatusSelector:
 
 class TaskCommentSelector:
     @staticmethod
-    def get_task(*, workspace, task_id):
-        return (
-            Task.objects.filter(
-                id=task_id,
-                campaign__workspace=workspace,
-                campaign__is_archived=False,
-            )
-            .first()
-        )
+    def get_task(*, workspace, task_id, include_archived=False):
+        queryset = Task.objects.filter(id=task_id, campaign__workspace=workspace)
+        if not include_archived:
+            queryset = queryset.filter(campaign__is_archived=False)
+        return queryset.first()
 
     @staticmethod
-    def get_comments(*, task):
-        return (
-            TaskComment.objects.filter(task=task)
-            .select_related("author")
-            .order_by("created_at", "id")
-        )
+    def get_comments(*, workspace=None, task_id=None, task=None):
+        if task is not None:
+            workspace, task_id = task.campaign.workspace, task.id
+        return TaskComment.objects.filter(task_id=task_id, task__campaign__workspace=workspace, is_deleted=False).select_related("author").order_by("created_at", "id")
 
     @staticmethod
-    def get_comment(*, task, comment_id):
-        return (
-            TaskComment.objects.filter(task=task,comment_id=comment_id,)
-            .select_related("author")
-            .first()
-        )
+    def get_comment(*, workspace=None, task_id=None, task=None, comment_id, for_update=False):
+        if task is not None:
+            workspace, task_id = task.campaign.workspace, task.id
+        queryset = TaskComment.objects.filter(id=comment_id, task_id=task_id, task__campaign__workspace=workspace, is_deleted=False).select_related("author", "task__campaign")
+        if for_update:
+            queryset = queryset.select_for_update(of=("self",))
+        return queryset.first()
 
 
 class TaskActivitySelector:
     @staticmethod
-    def get_activities(*, task):
-        return (
-            TaskActivity.objects.filter(task=task)
-            .select_related("actor")
-            .order_by("-created_at", "-id")
-        )
+    def get_activities(*, workspace=None, task_id=None, task=None):
+        if task is not None:
+            workspace, task_id = task.campaign.workspace, task.id
+        return TaskActivity.objects.filter(task_id=task_id, task__campaign__workspace=workspace).select_related("actor").order_by("-created_at", "-id")
 
 
 class CampaignScheduleSelector:

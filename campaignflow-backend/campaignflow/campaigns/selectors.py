@@ -1,4 +1,3 @@
-
 from django.db.models import QuerySet
 
 from campaignflow.campaigns.models import Campaign
@@ -26,11 +25,14 @@ class CampaignSelector:
         return queryset.first()
 
     @classmethod
-    def get_workspace_campaigns(cls, *, workspace, status=None, search=None, ordering="-created_at", include_archived=False,) -> QuerySet[Campaign]:
+    def get_workspace_campaigns(cls, *, workspace, status=None, client_id=None, search=None, ordering="-created_at", include_archived=False,) -> QuerySet[Campaign]:
         queryset = Campaign.objects.filter(workspace=workspace,).select_related("workspace", "created_by")
 
         if not include_archived:
             queryset = queryset.filter(is_archived=False)
+
+        if client_id is not None:
+            queryset = queryset.filter(client_id=client_id)
 
         if status:
             queryset = queryset.filter(status=status)
@@ -50,3 +52,7 @@ class CampaignSelector:
             queryset = queryset.filter(is_archived=False)
 
         return queryset.first()
+
+    @staticmethod
+    def get_reference_campaigns(*, workspace_id, campaign_ids):
+        return Campaign.objects.filter(workspace_id=workspace_id, id__in=campaign_ids, is_archived=False)

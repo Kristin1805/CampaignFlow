@@ -7,7 +7,7 @@ from django.conf import settings
 from django.core.validators import MinValueValidator, MaxValueValidator
 from django.db import models
 from django.utils import timezone
-from rest_framework.exceptions import ValidationError
+from django.core.exceptions import ValidationError
 
 from campaignflow.organization.validators import validate_timezone, validate_working_days
 
@@ -27,7 +27,7 @@ class WorkspaceMember(models.Model):
         editable=False,
     )
 
-    workspace = models.ForeignKey("organization.Workspace",on_delete=models.CASCADE,related_name="members",)
+    workspace = models.ForeignKey("organization.Workspace",on_delete=models.CASCADE,related_name="members", db_index=False,)
 
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="workspace_memberships",)
 
@@ -110,7 +110,7 @@ class Skill(models.Model):
 class WorkspaceMemberSkill(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False,)
 
-    workspace_member = models.ForeignKey("organization.WorkspaceMember", on_delete=models.CASCADE, related_name="member_skills",)
+    workspace_member = models.ForeignKey("organization.WorkspaceMember", on_delete=models.CASCADE, related_name="member_skills", db_index=False,)
 
     skill = models.ForeignKey("organization.Skill", on_delete=models.PROTECT, related_name="member_skills",)
 
@@ -139,7 +139,7 @@ class WorkspaceInvitation(models.Model):
         REVOKED = "revoked", "Revoked"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    workspace = models.ForeignKey("organization.Workspace", on_delete=models.CASCADE, related_name="invitations")
+    workspace = models.ForeignKey("organization.Workspace", on_delete=models.CASCADE, related_name="invitations", db_index=False)
     email = models.EmailField(max_length=254)
     role = models.CharField(max_length=20, choices=WorkspaceMember.Role.choices, default=WorkspaceMember.Role.MEMBER)
     token_hash = models.CharField(max_length=64, unique=True, editable=False)
@@ -185,7 +185,7 @@ class WorkspaceMemberAvailability(models.Model):
 
 class WorkspaceMemberTimeOff(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    workspace_member = models.ForeignKey("organization.WorkspaceMember", on_delete=models.CASCADE, related_name="time_off_periods")
+    workspace_member = models.ForeignKey("organization.WorkspaceMember", on_delete=models.CASCADE, related_name="time_off_periods", db_index=False)
     start_date = models.DateField()
     end_date = models.DateField()
     reason = models.CharField(max_length=255, blank=True, default="")
@@ -193,6 +193,7 @@ class WorkspaceMemberTimeOff(models.Model):
 
     class Meta:
         ordering = ["start_date", "end_date"]
+        indexes = [models.Index(fields=["workspace_member", "start_date", "end_date"], name="org_timeoff_member_dates_idx")]
         constraints = [
             models.CheckConstraint(condition=models.Q(end_date__gte=models.F("start_date")), name="workspace_time_off_valid_date_range"),
         ]
