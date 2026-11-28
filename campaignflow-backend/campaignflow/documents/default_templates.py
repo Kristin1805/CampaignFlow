@@ -1,35 +1,45 @@
-from campaignflow.documents.enums import DocumentTemplateCategory as Category
+from copy import deepcopy
+
+from campaignflow.documents.constants import TEMPLATE_SCHEMA_VERSION
+from campaignflow.documents.enums import (
+    DocumentTemplateCategory as Category,
+    DocumentSectionType as SectionType,
+    DocumentFieldType as FieldType,
+)
 
 
-def field(identifier, label, field_type="text", required=False, **kwargs):
+def field(identifier, label, field_type=FieldType.TEXT, required=False, **kwargs):
     return {
         "id": identifier,
         "label": label,
         "type": field_type,
         "required": required,
         "editable": True,
-        **kwargs,
+        **deepcopy(kwargs),
     }
 
 
-def section(identifier, title, section_type="rich_text", required=False, **kwargs):
+def section(identifier, title, section_type=SectionType.RICH_TEXT, required=False, **kwargs):
     return {
         "id": identifier,
         "title": title,
         "type": section_type,
         "required": required,
-        **kwargs,
+        **deepcopy(kwargs),
     }
 
 
 def table(identifier, title, columns, **kwargs):
-    return section(identifier, title, "table", columns=columns, **kwargs)
+    return section(
+        identifier, title, SectionType.TABLE,
+        columns=columns, **kwargs,
+    )
 
 
 def structure(*sections):
     return {
-        "schema_version": 1,
-        "sections": list(sections),
+        "schema_version": TEMPLATE_SCHEMA_VERSION,
+        "sections": deepcopy(list(sections)),
     }
 
 
@@ -39,18 +49,18 @@ def template(code, name, category, description, sections):
         "name": name,
         "category": category,
         "description": description,
-        "draft_structure": sections,
+        "draft_structure": deepcopy(sections),
     }
 
 
 def campaign_information():
     return section(
-        "campaign_information", "Campaign information", "key_value",
+        "campaign_information", "Campaign information", SectionType.KEY_VALUE,
         fields=[
             field("campaign_name", "Campaign name", placeholder="campaign.name"),
             field("workspace_name", "Workspace", placeholder="workspace.name"),
-            field("start_date", "Start date", "date", placeholder="campaign.start_date"),
-            field("launch_date", "Launch date", "date", placeholder="campaign.launch_date"),
+            field("start_date", "Start date", FieldType.DATE, placeholder="campaign.start_date"),
+            field("launch_date", "Launch date", FieldType.DATE, placeholder="campaign.launch_date"),
         ],
     )
 
@@ -61,7 +71,7 @@ def task_table():
         [
             field("title", "Task"),
             field("assignee", "Assignee"),
-            field("due_date", "Due date", "date"),
+            field("due_date", "Due date", FieldType.DATE),
             field("status", "Status"),
         ],
         placeholder="campaign.tasks",
@@ -98,7 +108,7 @@ DEFAULT_DOCUMENT_TEMPLATES = [
             section("tone", "Tone of voice"),
             section("references", "Creative references"),
             section(
-                "requirements", "Production requirements", "checklist",
+                "requirements", "Production requirements", SectionType.CHECKLIST,
                 items=[
                     "Brand guidelines reviewed",
                     "Visual direction approved",
@@ -124,9 +134,9 @@ DEFAULT_DOCUMENT_TEMPLATES = [
             section("budget", "Budget allocation"),
             table("kpis", "Success metrics", [
                 field("metric", "Metric", required=True),
-                field("baseline", "Baseline", "decimal"),
-                field("target", "Target", "decimal"),
-                field("actual", "Actual", "decimal"),
+                field("baseline", "Baseline", FieldType.DECIMAL),
+                field("target", "Target", FieldType.DECIMAL),
+                field("actual", "Actual", FieldType.DECIMAL),
             ]),
         ),
     ),
@@ -167,7 +177,7 @@ DEFAULT_DOCUMENT_TEMPLATES = [
                 field("platform", "Platform"),
                 field("format", "Format"),
                 field("assignee", "Responsible person"),
-                field("deadline", "Deadline", "date"),
+                field("deadline", "Deadline", FieldType.DATE),
             ]),
             section("approval", "Approval requirements"),
         ),
@@ -181,16 +191,16 @@ DEFAULT_DOCUMENT_TEMPLATES = [
             campaign_information(),
             section("video_objective", "Video objective"),
             section("hook", "Opening hook"),
-            section("duration", "Target duration in seconds", "number"),
+            section("duration", "Target duration in seconds", SectionType.NUMBER),
             table("scenes", "Scene breakdown", [
-                field("scene", "Scene", "number", required=True),
-                field("duration", "Duration in seconds", "number"),
-                field("visual", "Visual direction", "long_text"),
-                field("dialogue", "Dialogue", "long_text"),
-                field("overlay", "On-screen text", "long_text"),
+                field("scene", "Scene", FieldType.INTEGER, required=True),
+                field("duration", "Duration in seconds", FieldType.NUMBER),
+                field("visual", "Visual direction", FieldType.LONG_TEXT),
+                field("dialogue", "Dialogue", FieldType.LONG_TEXT),
+                field("overlay", "On-screen text", FieldType.LONG_TEXT),
                 field("audio", "Audio instructions"),
             ]),
-            section("cta", "Call to action", "plain_text"),
+            section("cta", "Call to action", SectionType.PLAIN_TEXT),
             section("production_notes", "Production notes"),
         ),
     ),
@@ -203,10 +213,10 @@ DEFAULT_DOCUMENT_TEMPLATES = [
             campaign_information(),
             section("audience", "Target audience"),
             section("tone", "Tone of voice"),
-            section("headline", "Headline", "plain_text"),
+            section("headline", "Headline", SectionType.PLAIN_TEXT),
             section("main_copy", "Main copy", required=True),
             section("alternative_copy", "Alternative copy"),
-            section("cta", "Call to action", "plain_text"),
+            section("cta", "Call to action", SectionType.PLAIN_TEXT),
             section("keywords", "Keywords"),
             section("notes", "Editorial notes"),
         ),
@@ -225,8 +235,8 @@ DEFAULT_DOCUMENT_TEMPLATES = [
                 field("influencer", "Influencer"),
                 field("platform", "Platform"),
                 field("deliverable", "Deliverable"),
-                field("budget", "Budget", "currency"),
-                field("deadline", "Deadline", "date"),
+                field("budget", "Budget", FieldType.CURRENCY),
+                field("deadline", "Deadline", FieldType.DATE),
             ]),
             section("measurement", "Performance measurement"),
         ),
@@ -240,16 +250,18 @@ DEFAULT_DOCUMENT_TEMPLATES = [
             table("influencers", "Influencers", [
                 field("name", "Name", required=True),
                 field("platform", "Platform"),
-                field("profile", "Profile URL", "url"),
-                field("followers", "Followers", "number"),
-                field("engagement", "Engagement rate", "percentage"),
+                field("profile", "Profile URL", FieldType.URL),
+                field("followers", "Followers", FieldType.INTEGER),
+                field("engagement", "Engagement rate", FieldType.PERCENTAGE),
                 field("contact", "Contact information"),
-                field("price", "Price", "currency"),
-                field("currency", "Currency", "choice", options=["EUR", "USD", "GBP"]),
-                field("status", "Status", "choice", options=[
+                field("price", "Price", FieldType.CURRENCY),
+                field("currency", "Currency", FieldType.CHOICE, options=[
+                    "EUR", "USD", "GBP",
+                ]),
+                field("status", "Status", FieldType.CHOICE, options=[
                     "New", "Contacted", "Negotiating", "Confirmed", "Rejected",
                 ]),
-                field("notes", "Notes", "long_text"),
+                field("notes", "Notes", FieldType.LONG_TEXT),
             ]),
         ),
     ),
@@ -265,11 +277,11 @@ DEFAULT_DOCUMENT_TEMPLATES = [
                 field("channel", "Channel"),
                 field("placement", "Placement"),
                 field("audience", "Audience"),
-                field("budget", "Budget", "currency"),
-                field("start_date", "Start date", "date"),
-                field("end_date", "End date", "date"),
-                field("impressions", "Target impressions", "number"),
-                field("cpc", "Target CPC", "currency"),
+                field("budget", "Budget", FieldType.CURRENCY),
+                field("start_date", "Start date", FieldType.DATE),
+                field("end_date", "End date", FieldType.DATE),
+                field("impressions", "Target impressions", FieldType.INTEGER),
+                field("cpc", "Target CPC", FieldType.CURRENCY),
             ]),
             section("optimization", "Optimization strategy"),
         ),
@@ -281,14 +293,17 @@ DEFAULT_DOCUMENT_TEMPLATES = [
         "Track planned and actual campaign expenses.",
         structure(
             campaign_information(),
-            section("currency", "Currency", "select", options=["EUR", "USD", "GBP"]),
+            section(
+                "currency", "Currency", SectionType.SELECT,
+                options=["EUR", "USD", "GBP"],
+            ),
             table("expenses", "Budget breakdown", [
                 field("category", "Category", required=True),
                 field("description", "Description"),
-                field("planned", "Planned amount", "currency"),
-                field("actual", "Actual amount", "currency"),
+                field("planned", "Planned amount", FieldType.CURRENCY),
+                field("actual", "Actual amount", FieldType.CURRENCY),
                 field("supplier", "Supplier"),
-                field("paid", "Paid", "boolean", default=False),
+                field("paid", "Paid", FieldType.BOOLEAN, default=False),
                 field("notes", "Notes"),
             ]),
         ),
@@ -302,12 +317,12 @@ DEFAULT_DOCUMENT_TEMPLATES = [
             section("market", "Market overview"),
             table("competitors", "Competitor comparison", [
                 field("name", "Competitor", required=True),
-                field("website", "Website", "url"),
+                field("website", "Website", FieldType.URL),
                 field("positioning", "Positioning"),
-                field("strengths", "Strengths", "long_text"),
-                field("weaknesses", "Weaknesses", "long_text"),
+                field("strengths", "Strengths", FieldType.LONG_TEXT),
+                field("weaknesses", "Weaknesses", FieldType.LONG_TEXT),
                 field("channels", "Marketing channels"),
-                field("notes", "Notes", "long_text"),
+                field("notes", "Notes", FieldType.LONG_TEXT),
             ]),
             section("opportunities", "Identified opportunities"),
             section("recommendations", "Recommendations"),
@@ -323,11 +338,13 @@ DEFAULT_DOCUMENT_TEMPLATES = [
             section("general_feedback", "General feedback"),
             table("feedback_items", "Feedback items", [
                 field("deliverable", "Deliverable"),
-                field("feedback", "Feedback", "long_text"),
-                field("priority", "Priority", "choice", options=["Low", "Medium", "High"]),
+                field("feedback", "Feedback", FieldType.LONG_TEXT),
+                field("priority", "Priority", FieldType.CHOICE, options=[
+                    "Low", "Medium", "High",
+                ]),
                 field("assignee", "Responsible person"),
-                field("deadline", "Deadline", "date"),
-                field("resolved", "Resolved", "boolean", default=False),
+                field("deadline", "Deadline", FieldType.DATE),
+                field("resolved", "Resolved", FieldType.BOOLEAN, default=False),
             ]),
             section("next_steps", "Next steps"),
         ),
@@ -342,8 +359,8 @@ DEFAULT_DOCUMENT_TEMPLATES = [
             section("summary", "Executive summary"),
             table("metrics", "Performance metrics", [
                 field("metric", "Metric"),
-                field("target", "Target", "decimal"),
-                field("actual", "Actual", "decimal"),
+                field("target", "Target", FieldType.DECIMAL),
+                field("actual", "Actual", FieldType.DECIMAL),
                 field("notes", "Notes"),
             ]),
             section("achievements", "Key achievements"),
@@ -365,7 +382,7 @@ DEFAULT_DOCUMENT_TEMPLATES = [
                 field("contact", "Contact"),
                 field("topic", "Pitch topic"),
                 field("status", "Status"),
-                field("publication_date", "Publication date", "date"),
+                field("publication_date", "Publication date", FieldType.DATE),
             ]),
             section("timeline", "PR timeline"),
             section("crisis_plan", "Crisis communication plan"),
@@ -377,12 +394,12 @@ DEFAULT_DOCUMENT_TEMPLATES = [
         "event-planning", "Event Planning", Category.EVENTS,
         "Organize marketing events.",
         structure(
-            section("event_name", "Event name", "plain_text", required=True),
-            section("event_date", "Event date", "date"),
-            section("location", "Location", "plain_text"),
+            section("event_name", "Event name", SectionType.PLAIN_TEXT, required=True),
+            section("event_date", "Event date", SectionType.DATE),
+            section("location", "Location", SectionType.PLAIN_TEXT),
             section("objectives", "Event objectives"),
             table("agenda", "Event agenda", [
-                field("start_at", "Start time", "datetime"),
+                field("start_at", "Start time", FieldType.DATETIME),
                 field("activity", "Activity"),
                 field("responsible", "Responsible person"),
                 field("location", "Location"),
@@ -397,7 +414,7 @@ DEFAULT_DOCUMENT_TEMPLATES = [
         "meeting-notes", "Meeting Notes", Category.OPERATIONS,
         "Record meetings and action items.",
         structure(
-            section("meeting_date", "Meeting date", "date"),
+            section("meeting_date", "Meeting date", SectionType.DATE),
             section("participants", "Participants"),
             section("agenda", "Agenda"),
             section("discussion", "Discussion"),
@@ -405,8 +422,8 @@ DEFAULT_DOCUMENT_TEMPLATES = [
             table("action_items", "Action items", [
                 field("action", "Action", required=True),
                 field("assignee", "Responsible person"),
-                field("deadline", "Deadline", "date"),
-                field("completed", "Completed", "boolean", default=False),
+                field("deadline", "Deadline", FieldType.DATE),
+                field("completed", "Completed", FieldType.BOOLEAN, default=False),
             ]),
         ),
     ),
@@ -421,6 +438,11 @@ DEFAULT_DOCUMENT_TEMPLATES = [
     ),
 ]
 
+
 SYSTEM_TEMPLATE_CODES = frozenset(
     item["code"] for item in DEFAULT_DOCUMENT_TEMPLATES
 )
+
+
+def get_default_document_templates():
+    return deepcopy(DEFAULT_DOCUMENT_TEMPLATES)

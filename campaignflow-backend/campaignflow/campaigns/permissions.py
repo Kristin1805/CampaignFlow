@@ -7,6 +7,8 @@ from campaignflow.organization.selectors import WorkspaceSelector
 class CampaignPermission:
     @staticmethod
     def get_membership(*, workspace_id, user):
+        if not user.is_authenticated or not user.is_active:
+            raise PermissionDenied("Authentication required.")
         membership = WorkspaceSelector.get_membership(workspace_id=workspace_id, user=user,)
 
         if membership is None:

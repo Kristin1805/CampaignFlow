@@ -25,6 +25,7 @@ class CalendarConflictType(models.TextChoices):
     ASSIGNEE_OVERLAP = "ASSIGNEE_OVERLAP", "Assignee overlap"
     OUTSIDE_CAMPAIGN_PERIOD = "OUTSIDE_CAMPAIGN_PERIOD", "Outside campaign period"
 
+
 class PostingPlanView(models.TextChoices):
     ALL = "all", "All content"
     WEEK = "week", "Week"

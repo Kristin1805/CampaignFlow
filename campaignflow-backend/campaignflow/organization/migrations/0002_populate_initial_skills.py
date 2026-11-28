@@ -1,8 +1,7 @@
-
 from django.db import migrations
 
 
-INITIAL_SKILLS = [
+INITIAL_SKILLS = (
     ("copywriting", "Copywriting"),
     ("graphic-design", "Graphic Design"),
     ("video-editing", "Video Editing"),
@@ -14,28 +13,28 @@ INITIAL_SKILLS = [
     ("photography", "Photography"),
     ("seo", "SEO"),
     ("analytics", "Analytics"),
-]
+)
 
 
-def populate_skills(apps, schema_editor):
+def populate_initial_skills(apps, schema_editor):
     Skill = apps.get_model("organization", "Skill")
+    database_alias = schema_editor.connection.alias
 
     for code, name in INITIAL_SKILLS:
-        Skill.objects.using(schema_editor.connection.alias).get_or_create(
-            code=code,
-            defaults={"name": name},
+        Skill.objects.using(database_alias).get_or_create(
+            code=code, defaults={"name": name},
         )
 
 
 class Migration(migrations.Migration):
 
     dependencies = [
-        ("organization", "0003_skill_workspacememberskill"),
+        ("organization", "0001_initial"),
     ]
 
     operations = [
         migrations.RunPython(
-            populate_skills,
+            populate_initial_skills,
             reverse_code=migrations.RunPython.noop,
         ),
     ]

@@ -44,6 +44,7 @@ class Task(models.Model):
         ordering = ["created_at"]
         indexes = [
             models.Index(fields=["campaign", "status"]),
+            models.Index(fields=["campaign", "created_at", "id"], name="task_campaign_created_idx"),
             models.Index(fields=["assignee", "status"]),
             models.Index(fields=["required_skill", "status"]),
             models.Index(fields=["planned_start", "planned_end"]),
@@ -102,7 +103,7 @@ class TaskStatusHistory(models.Model):
 
     class Meta:
         ordering = ["created_at", "id"]
-        indexes = [models.Index(fields=["task", "created_at"])]
+        indexes = [models.Index(fields=["task", "created_at", "id"])]
 
     def __str__(self):
         return f"{self.task_id}: {self.previous_status} -> {self.new_status}"
@@ -141,7 +142,7 @@ class TaskComment(models.Model):
 
     class Meta:
         ordering = ["created_at", "id"]
-        indexes = [models.Index(fields=["task", "created_at"])]
+        indexes = [models.Index(fields=["task", "created_at", "id"])]
 
     def __str__(self):
         return f"Comment {self.id} on task {self.task_id}"
@@ -157,7 +158,7 @@ class TaskActivity(models.Model):
 
     class Meta:
         ordering = ["created_at", "id"]
-        indexes = [models.Index(fields=["task", "created_at"])]
+        indexes = [models.Index(fields=["task", "created_at", "id"])]
 
     def __str__(self):
         return f"{self.action} on task {self.task_id}"

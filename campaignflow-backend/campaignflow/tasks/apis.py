@@ -48,8 +48,6 @@ class TaskInputSerializer(serializers.Serializer):
     priority = serializers.ChoiceField(choices=TaskPriority.choices, required=False)
     estimated_hours = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=0, required=False)
     actual_hours = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=0, required=False)
-    planned_start = serializers.DateField(required=False, allow_null=True)
-    planned_end = serializers.DateField(required=False, allow_null=True)
     due_at = serializers.DateTimeField(required=False, allow_null=True)
 
     def to_internal_value(self, data):
@@ -71,6 +69,8 @@ class TaskListQuerySerializer(serializers.Serializer):
 class TaskApiPermission:
     @staticmethod
     def get_membership(*, workspace_id, user):
+        if not user.is_authenticated or not user.is_active:
+            raise PermissionDenied("Active authentication required.")
         membership = WorkspaceSelector.get_membership(workspace_id=workspace_id, user=user)
 
         if membership is None:
@@ -88,7 +88,7 @@ class CampaignTasksApi(PrivateApi):
     def get(self, request, workspace_id, campaign_id, *args, **kwargs):
         membership = TaskApiPermission.get_membership(workspace_id=workspace_id, user=request.user)
 
-        campaign = Campaign.objects.filter(id=campaign_id, workspace=membership.workspace).first()
+        campaign = Campaign.objects.filter(id=campaign_id, workspace=membership.workspace, is_archived=False).first()
         if campaign is None:
             raise NotFound("Campaign not found.")
 

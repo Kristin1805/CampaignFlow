@@ -7,12 +7,9 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from campaignflow.content.constants import (
-    MAX_CALENDAR_RANGE_DAYS,
-    CALENDAR_TERMINAL_STATUSES,
+    MAX_CALENDAR_RANGE_DAYS, CALENDAR_TERMINAL_STATUSES,
 )
-from campaignflow.content.enums import (
-    CalendarView, ContentStatus, CalendarConflictType,
-)
+from campaignflow.content.enums import CalendarView, ContentStatus, CalendarConflictType
 
 
 class CalendarPeriod:
@@ -24,30 +21,34 @@ class CalendarPeriod:
         tz = ZoneInfo(workspace.timezone)
         reference_date = reference_date or timezone.localdate(timezone=tz)
 
-        if view == CalendarView.DAY:
-            start_date = reference_date
-            end_date = reference_date
+        try:
+            if view == CalendarView.DAY:
+                start_date = reference_date
+                end_date = reference_date
 
-        elif view == CalendarView.WEEK:
-            start_date = reference_date - timedelta(days=reference_date.weekday())
-            end_date = start_date + timedelta(days=6)
+            elif view == CalendarView.WEEK:
+                start_date = reference_date - timedelta(days=reference_date.weekday())
+                end_date = start_date + timedelta(days=6)
 
-        elif view == CalendarView.MONTH:
-            start_date = reference_date.replace(day=1)
-            last_day = monthrange(reference_date.year, reference_date.month)[1]
-            end_date = reference_date.replace(day=last_day)
+            elif view == CalendarView.MONTH:
+                start_date = reference_date.replace(day=1)
+                last_day = monthrange(reference_date.year, reference_date.month)[1]
+                end_date = reference_date.replace(day=last_day)
 
-        elif view == CalendarView.CUSTOM:
-            if date_from is None or date_to is None:
-                raise ValidationError({
-                    "date_range": "Custom view requires date_from and date_to.",
-                })
+            elif view == CalendarView.CUSTOM:
+                if date_from is None or date_to is None:
+                    raise ValidationError({
+                        "date_range": "Custom view requires date_from and date_to.",
+                    })
 
-            start_date = date_from
-            end_date = date_to
+                start_date = date_from
+                end_date = date_to
 
-        else:
-            raise ValidationError({"view": "Invalid calendar view."})
+            else:
+                raise ValidationError({"view": "Invalid calendar view."})
+
+        except OverflowError as exc:
+            raise ValidationError({"date_range": "Unsupported calendar range."}) from exc
 
         if start_date > end_date:
             raise ValidationError({"date_to": "End date must not precede start date."})
@@ -88,13 +89,16 @@ class CalendarPeriod:
         end_date = period["date_to"]
         view = period["view"]
 
-        if view == CalendarView.MONTH:
-            previous_date = (start_date - timedelta(days=1)).replace(day=1)
+        try:
+            if view == CalendarView.MONTH:
+                previous_date = (start_date - timedelta(days=1)).replace(day=1)
+            else:
+                previous_date = start_date - timedelta(days=period["total_days"])
+
             next_date = end_date + timedelta(days=1)
 
-        else:
-            previous_date = start_date - timedelta(days=period["total_days"])
-            next_date = end_date + timedelta(days=1)
+        except OverflowError as exc:
+            raise ValidationError({"date_range": "Unsupported navigation range."}) from exc
 
         return {
             "previous_date": previous_date,
@@ -119,16 +123,13 @@ class CalendarCalculator:
     @classmethod
     def group_by_date(cls, *, content_items, period):
         grouped = defaultdict(list)
+        tz = ZoneInfo(period["timezone"])
 
         for item in content_items:
             if item.publication_at is None:
                 continue
 
-            local_date = cls.get_local_date(
-                publication_at=item.publication_at,
-                timezone_name=period["timezone"],
-            )
-
+            local_date = item.publication_at.astimezone(tz).date()
             grouped[local_date].append(item)
 
         return [
@@ -154,6 +155,7 @@ class CalendarCalculator:
 
         overdue_count = 0
         unassigned_count = 0
+        tz = ZoneInfo(period["timezone"])
 
         for item in content_items:
             status_counts[item.status] += 1
@@ -171,10 +173,7 @@ class CalendarCalculator:
                 unassigned_count += 1
 
             if item.publication_at is not None:
-                local_date = cls.get_local_date(
-                    publication_at=item.publication_at,
-                    timezone_name=period["timezone"],
-                )
+                local_date = item.publication_at.astimezone(tz).date()
                 daily_counts[local_date] += 1
 
             if cls.is_overdue(content_item=item, now=now):
@@ -234,45 +233,22 @@ class CalendarConflictDetector:
             "affected_content_count": len(content_ids),
         }
 
-    @staticmethod
-    def normalize_boundary(*, value, tz):
-        if value is None:
-            return None
-
-        if isinstance(value, datetime):
-            if timezone.is_naive(value):
-                return timezone.make_aware(value, timezone=tz)
-
-            return value
-
-        if isinstance(value, date):
-            return datetime.combine(value, time.min, tzinfo=tz)
-
-        return None
-
     @classmethod
     def is_outside_campaign_period(cls, *, content_item, timezone_name):
+        if content_item.publication_at is None:
+            return False
+
         campaign = content_item.campaign
-        publication_at = content_item.publication_at
-        tz = ZoneInfo(timezone_name)
 
-        start_value = getattr(campaign, "start_at", None)
-        end_value = getattr(campaign, "launch_at", None)
+        local_date = CalendarCalculator.get_local_date(
+            publication_at=content_item.publication_at,
+            timezone_name=timezone_name,
+        )
 
-        start_at = cls.normalize_boundary(value=start_value, tz=tz)
-        end_at = cls.normalize_boundary(value=end_value, tz=tz)
-
-        if start_at is not None and publication_at < start_at:
-            return True
-
-        if end_at is not None:
-            if isinstance(end_value, date) and not isinstance(end_value, datetime):
-                return publication_at >= end_at + timedelta(days=1)
-
-            if publication_at > end_at:
-                return True
-
-        return False
+        return (
+            (campaign.starts_on is not None and local_date < campaign.starts_on)
+            or (campaign.ends_on is not None and local_date > campaign.ends_on)
+        )
 
     @classmethod
     def detect(cls, *, content_items, timezone_name):
@@ -289,9 +265,7 @@ class CalendarConflictDetector:
             if item.assignee_id is not None:
                 assignee_groups[(item.assignee_id, item.publication_at)].append(item)
 
-            if cls.is_outside_campaign_period(
-                content_item=item, timezone_name=timezone_name,
-            ):
+            if cls.is_outside_campaign_period(content_item=item, timezone_name=timezone_name):
                 conflicts.append(cls.create_conflict(
                     conflict_type=CalendarConflictType.OUTSIDE_CAMPAIGN_PERIOD,
                     message="Publication is scheduled outside the campaign period.",

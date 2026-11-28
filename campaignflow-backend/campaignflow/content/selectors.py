@@ -1,4 +1,4 @@
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from django.db.models import Q, F, Count
@@ -6,9 +6,14 @@ from django.utils import timezone
 
 from campaignflow.campaigns.models import Campaign
 from campaignflow.content.calendar import CalendarPeriod
-from campaignflow.content.constants import CALENDAR_TERMINAL_STATUSES, POSTING_PLAN_ORDERING_FIELDS
+from campaignflow.content.constants import (
+    CALENDAR_TERMINAL_STATUSES, POSTING_PLAN_ORDERING_FIELDS,
+)
 from campaignflow.content.enums import ContentStatus, PostingPlanView
-from campaignflow.content.models import ContentItem, ContentPlatform, ContentFormat, ContentStatusHistory
+from campaignflow.content.models import (
+    ContentItem, ContentPlatform, ContentFormat,
+    ContentStatusHistory, PostingPlanPreference,
+)
 from campaignflow.organization.models import WorkspaceMember
 from campaignflow.tasks.models import Task
 
@@ -34,8 +39,17 @@ class ContentSelector:
             campaign__workspace=workspace, campaign__is_archived=False,
         ).select_related(
             "campaign", "campaign__workspace", "platform", "content_format",
-            "assignee", "assignee__user", "related_task", "created_by", "updated_by",
+            "assignee", "assignee__user", "created_by", "updated_by",
         )
+
+    @classmethod
+    def get_reference_content_items(cls, *, workspace, content_ids):
+        return ContentItem.objects.filter(
+            id__in=content_ids,
+            campaign__workspace=workspace,
+            campaign__is_archived=False,
+            is_archived=False,
+        ).order_by("id")
 
     @classmethod
     def get_by_id(cls, *, workspace, content_id, include_archived=False):
@@ -46,12 +60,25 @@ class ContentSelector:
 
         return queryset.first()
 
+    @staticmethod
+    def apply_search(*, queryset, search):
+        if not search:
+            return queryset
+
+        return queryset.filter(
+            Q(title__icontains=search)
+            | Q(topic__icontains=search)
+            | Q(copy__icontains=search)
+            | Q(description__icontains=search)
+        )
+
     @classmethod
     def get_content(cls, *, workspace, filters=None):
         filters = filters or {}
-        queryset = cls.get_base_queryset(workspace=workspace)
 
-        queryset = queryset.filter(is_archived=filters.get("is_archived", False))
+        queryset = cls.get_base_queryset(workspace=workspace).filter(
+            is_archived=filters.get("is_archived", False),
+        )
 
         filter_fields = {
             "campaign_id": "campaign_id",
@@ -66,16 +93,7 @@ class ContentSelector:
             if filters.get(key) is not None:
                 queryset = queryset.filter(**{field: filters[key]})
 
-        if filters.get("search"):
-            search = filters["search"]
-
-            queryset = queryset.filter(
-                Q(title__icontains=search)
-                | Q(topic__icontains=search)
-                | Q(copy__icontains=search)
-                | Q(description__icontains=search)
-            )
-
+        queryset = cls.apply_search(queryset=queryset, search=filters.get("search"))
         tz = ZoneInfo(workspace.timezone)
 
         if filters.get("date_from"):
@@ -83,10 +101,13 @@ class ContentSelector:
             queryset = queryset.filter(publication_at__gte=date_from)
 
         if filters.get("date_to"):
-            date_to = datetime.combine(
-                filters["date_to"] + timedelta(days=1), time.min, tzinfo=tz,
-            )
-            queryset = queryset.filter(publication_at__lt=date_to)
+            if filters["date_to"] == date.max:
+                queryset = queryset.filter(publication_at__isnull=False)
+            else:
+                date_to = datetime.combine(
+                    filters["date_to"] + timedelta(days=1), time.min, tzinfo=tz,
+                )
+                queryset = queryset.filter(publication_at__lt=date_to)
 
         ordering = filters.get("ordering", "-created_at")
 
@@ -117,13 +138,11 @@ class ContentSelector:
     def get_related_task(*, campaign, task_id):
         return Task.objects.filter(id=task_id, campaign=campaign).first()
 
-    @staticmethod
-    def get_locked_content(*, workspace, content_id, include_archived=False):
-        queryset = ContentItem.objects.select_for_update().filter(
-            id=content_id,
-            campaign__workspace=workspace,
-            campaign__is_archived=False,
-        )
+    @classmethod
+    def get_locked_content(cls, *, workspace, content_id, include_archived=False):
+        queryset = cls.get_base_queryset(workspace=workspace).select_for_update(
+            of=("self",),
+        ).filter(id=content_id)
 
         if not include_archived:
             queryset = queryset.filter(is_archived=False)
@@ -173,15 +192,7 @@ class ContentCalendarSelector:
             if values:
                 queryset = queryset.filter(**{field: values})
 
-        search = filters.get("search")
-
-        if search:
-            queryset = queryset.filter(
-                Q(title__icontains=search)
-                | Q(topic__icontains=search)
-                | Q(copy__icontains=search)
-                | Q(description__icontains=search)
-            )
+        queryset = ContentSelector.apply_search(queryset=queryset, search=filters.get("search"),)
 
         if filters.get("unassigned_only"):
             queryset = queryset.filter(assignee_id__isnull=True)
@@ -190,32 +201,46 @@ class ContentCalendarSelector:
 
     @classmethod
     def get_calendar_events(cls, *, workspace, period, filters=None):
-        return cls.get_filtered_queryset(workspace=workspace, filters=filters,).filter(publication_at__gte=period["start_at"], publication_at__lt=period["end_at"],).order_by("publication_at", "id")
+        return cls.get_filtered_queryset(workspace=workspace, filters=filters).filter(
+            publication_at__gte=period["start_at"],
+            publication_at__lt=period["end_at"],
+        ).defer(
+            "description", "creative_instructions", "internal_notes",
+            "destination_url", "utm_url", "hashtags", "cta",
+        ).order_by("publication_at", "id")
 
     @classmethod
     def get_unscheduled_content(cls, *, workspace, filters=None):
-        return cls.get_filtered_queryset(workspace=workspace, filters=filters).filter(publication_at__isnull=True).exclude(status__in=CALENDAR_TERMINAL_STATUSES).order_by("-created_at", "-id")
+        return cls.get_filtered_queryset(workspace=workspace, filters=filters).filter(
+            publication_at__isnull=True,
+        ).exclude(status__in=CALENDAR_TERMINAL_STATUSES).order_by("-created_at", "-id")
 
     @classmethod
     def get_unscheduled_count(cls, *, workspace, filters=None):
-        return cls.get_unscheduled_content(workspace=workspace, filters=filters,).count()
+        return cls.get_unscheduled_content(workspace=workspace, filters=filters).count()
 
     @classmethod
     def get_conflict_candidates(cls, *, workspace, period):
-        return cls.get_calendar_events(
-            workspace=workspace, period=period,
-        ).exclude(status__in=CALENDAR_TERMINAL_STATUSES)
+        return ContentItem.objects.filter(
+            campaign__workspace=workspace,
+            campaign__is_archived=False,
+            is_archived=False,
+            publication_at__gte=period["start_at"],
+            publication_at__lt=period["end_at"],
+        ).exclude(
+            status__in=CALENDAR_TERMINAL_STATUSES,
+        ).select_related("campaign").only(
+            "id", "campaign_id", "platform_id", "assignee_id",
+            "publication_at", "status",
+            "campaign__id", "campaign__starts_on", "campaign__ends_on",
+        ).order_by("publication_at", "id")
 
     @staticmethod
     def get_locked_content_items(*, workspace, content_ids):
         return list(
-            ContentItem.objects.select_for_update()
-            .filter(
-                id__in=content_ids,
-                campaign__workspace=workspace,
-                campaign__is_archived=False,
-                is_archived=False,
-            )
+            ContentSelector.get_base_queryset(workspace=workspace)
+            .select_for_update(of=("self",))
+            .filter(id__in=content_ids, is_archived=False)
             .order_by("id")
         )
 
@@ -280,6 +305,7 @@ class PostingPlanSelector:
     @staticmethod
     def get_summary(*, queryset):
         now = timezone.now()
+        queryset = queryset.order_by()
 
         summary = queryset.aggregate(
             total_publications=Count("id"),
@@ -298,26 +324,29 @@ class PostingPlanSelector:
         )
 
         summary["by_platform"] = list(
-            queryset.order_by().values(
-                "platform_id", "platform__name",
-            ).annotate(total=Count("id")).order_by("-total", "platform_id")
+            queryset.values("platform_id", "platform__name")
+            .annotate(total=Count("id")).order_by("-total", "platform_id")
         )
 
         summary["by_campaign"] = list(
-            queryset.order_by().values(
-                "campaign_id", "campaign__name",
-            ).annotate(total=Count("id")).order_by("-total", "campaign_id")
+            queryset.values("campaign_id", "campaign__name")
+            .annotate(total=Count("id")).order_by("-total", "campaign_id")
         )
 
         summary["by_status"] = list(
-            queryset.order_by().values("status")
+            queryset.values("status")
             .annotate(total=Count("id")).order_by("-total", "status")
         )
 
         summary["by_assignee"] = list(
-            queryset.order_by().values(
-                "assignee_id", "assignee__user__email",
-            ).annotate(total=Count("id")).order_by("-total", "assignee_id")
+            queryset.values("assignee_id", "assignee__user__email")
+            .annotate(total=Count("id")).order_by("-total", "assignee_id")
         )
 
         return summary
+
+    @staticmethod
+    def get_preference(*, workspace, user):
+        return PostingPlanPreference.objects.filter(
+            workspace=workspace, user=user,
+        ).first()

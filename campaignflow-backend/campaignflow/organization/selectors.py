@@ -13,6 +13,9 @@ User = get_user_model()
 
 
 class WorkspaceMemberSelector:
+    @staticmethod
+    def get_reference_members(*, workspace_id: UUID, member_ids) -> QuerySet[WorkspaceMember]:
+        return WorkspaceMember.objects.filter(workspace_id=workspace_id, id__in=member_ids, user__is_active=True).exclude(role=WorkspaceMember.Role.GUEST).select_related("user")
 
     @staticmethod
     def get_by_user_and_workspace(*, user: User, workspace: Workspace) -> WorkspaceMember | None:
@@ -62,7 +65,7 @@ class WorkspaceSelector:
 
     @staticmethod
     def get_membership(*, workspace_id: UUID, user: User) -> WorkspaceMember | None:
-        return WorkspaceMember.objects.filter(workspace_id=workspace_id, user=user).select_related("workspace").first()
+        return WorkspaceMember.objects.filter(workspace_id=workspace_id, user=user, user__is_active=True).select_related("workspace").first()
 
     @staticmethod
     def get_workspace_for_user(*, workspace_id: UUID, user: User) -> Workspace | None:
@@ -122,6 +125,14 @@ class WorkspaceInvitationSelector:
 
 
 class SkillSelector:
+    @staticmethod
+    def get_by_id(*, skill_id: UUID) -> Skill | None:
+        return Skill.objects.filter(id=skill_id).first()
+
+    @staticmethod
+    def get_skill_data(skill: Skill) -> dict:
+        return {"id": str(skill.id), "code": skill.code, "name": skill.name}
+
     @staticmethod
     def get_all_skills() -> QuerySet[Skill]:
         return Skill.objects.all().order_by("name")

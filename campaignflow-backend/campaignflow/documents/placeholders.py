@@ -1,3 +1,9 @@
+from copy import deepcopy
+
+
+from copy import deepcopy
+
+
 PLACEHOLDER_REGISTRY = {
     "workspace.name": {
         "label": "Workspace name",
@@ -51,15 +57,18 @@ class DocumentPlaceholderRegistry:
 
     @staticmethod
     def exists(*, key):
-        return key in PLACEHOLDER_REGISTRY
+        return isinstance(key, str) and key in PLACEHOLDER_REGISTRY
 
-    @staticmethod
-    def get(*, key):
-        return PLACEHOLDER_REGISTRY.get(key)
+    @classmethod
+    def get(cls, *, key):
+        if not cls.exists(key=key):
+            return None
+
+        return deepcopy(PLACEHOLDER_REGISTRY[key])
 
     @staticmethod
     def get_all():
         return [
-            {"key": key, **definition}
+            {"key": key, **deepcopy(definition)}
             for key, definition in PLACEHOLDER_REGISTRY.items()
         ]

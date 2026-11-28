@@ -7,6 +7,8 @@ from campaignflow.organization.selectors import WorkspaceSelector
 class TaskDependencyPermission:
     @staticmethod
     def get_membership(*, workspace_id, user):
+        if not user.is_authenticated or not user.is_active:
+            raise PermissionDenied("Active authentication required.")
         membership = WorkspaceSelector.get_membership(workspace_id=workspace_id, user=user)
         if membership is None:
             raise NotFound("Workspace not found.")
@@ -21,6 +23,8 @@ class TaskDependencyPermission:
 class TaskStatusPermission:
     @staticmethod
     def get_membership(*, workspace_id, user):
+        if not user.is_authenticated or not user.is_active:
+            raise PermissionDenied("Active authentication required.")
         membership = WorkspaceSelector.get_membership(workspace_id=workspace_id, user=user)
         if membership is None:
             raise NotFound("Workspace not found.")
@@ -36,6 +40,8 @@ class TaskStatusPermission:
 class TaskCommentPermission:
     @staticmethod
     def get_membership(*, workspace_id, user):
+        if not user.is_authenticated or not user.is_active:
+            raise PermissionDenied("Active authentication required.")
         membership = WorkspaceSelector.get_membership(workspace_id=workspace_id, user=user)
         if membership is None:
             raise NotFound("Workspace not found.")

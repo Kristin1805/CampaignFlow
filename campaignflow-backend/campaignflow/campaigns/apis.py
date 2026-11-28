@@ -1,4 +1,3 @@
-
 from rest_framework import serializers, status
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.exceptions import NotFound
@@ -14,6 +13,7 @@ from campaignflow.campaigns.permissions import CampaignPermission
 class CampaignOutputSerializer(serializers.Serializer):
     id = serializers.UUIDField()
     workspace_id = serializers.UUIDField()
+    client_id = serializers.UUIDField(allow_null=True)
     name = serializers.CharField()
     description = serializers.CharField()
     goal = serializers.CharField()
@@ -30,6 +30,7 @@ class CampaignOutputSerializer(serializers.Serializer):
 
 
 class CampaignInputSerializer(serializers.Serializer):
+    client_id = serializers.UUIDField(required=False, allow_null=True)
     name = serializers.CharField(max_length=255, required=False, allow_blank=False)
     description = serializers.CharField(required=False, allow_blank=True)
     goal = serializers.CharField(required=False, allow_blank=True)
@@ -46,6 +47,7 @@ class CampaignInputSerializer(serializers.Serializer):
 
 
 class CampaignListQuerySerializer(serializers.Serializer):
+    client_id = serializers.UUIDField(required=False)
     status = serializers.ChoiceField(choices=Campaign.Status.choices, required=False)
     search = serializers.CharField(required=False, allow_blank=True)
     ordering = serializers.ChoiceField(
