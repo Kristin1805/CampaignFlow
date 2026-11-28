@@ -35,12 +35,17 @@ from campaignflow.documents.apis import (
     DocumentSectionDetailsApi,
     DocumentAutosaveApi,
     DocumentTableListApi,
+    DocumentTableDetailsApi,
+    DocumentTableColumnsApi,
     DocumentTableRowsApi,
     DocumentTableRowDetailsApi,
+    DocumentTableRowDuplicateApi,
+    DocumentTableRowsReorderApi,
     DocumentTableBulkUpdateApi,
     DocumentTableBulkDeleteApi,
     DocumentTableAggregationsApi,
     DocumentTablePasteApi,
+    DocumentTablePreferencesApi,
 )
 
 
@@ -121,12 +126,17 @@ urlpatterns = [
 
     # Dynamic tables
     path(TABLE_PREFIX, DocumentTableListApi.as_view(), name="document-table-list"),
+    path(TABLE_DETAIL_PREFIX, DocumentTableDetailsApi.as_view(), name="document-table-details"),
+    path(TABLE_DETAIL_PREFIX + "columns/", DocumentTableColumnsApi.as_view(), name="document-table-columns"),
     path(TABLE_DETAIL_PREFIX + "aggregations/", DocumentTableAggregationsApi.as_view(), name="document-table-aggregations"),
+    path(TABLE_DETAIL_PREFIX + "preferences/", DocumentTablePreferencesApi.as_view(), name="document-table-preferences"),
 
     # Dynamic table rows
     path(ROW_PREFIX, DocumentTableRowsApi.as_view(), name="document-table-rows"),
     path(ROW_PREFIX + "bulk-update/", DocumentTableBulkUpdateApi.as_view(), name="document-table-rows-bulk-update"),
     path(ROW_PREFIX + "bulk-delete/", DocumentTableBulkDeleteApi.as_view(), name="document-table-rows-bulk-delete"),
     path(ROW_PREFIX + "paste/", DocumentTablePasteApi.as_view(), name="document-table-rows-paste"),
+    path(ROW_PREFIX + "reorder/", DocumentTableRowsReorderApi.as_view(), name="document-table-rows-reorder"),
     path(ROW_DETAIL_PREFIX, DocumentTableRowDetailsApi.as_view(), name="document-table-row-details"),
+    path(ROW_DETAIL_PREFIX + "duplicate/", DocumentTableRowDuplicateApi.as_view(), name="document-table-row-duplicate"),
 ]

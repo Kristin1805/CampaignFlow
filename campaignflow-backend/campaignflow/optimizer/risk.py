@@ -1,315 +1,74 @@
 from collections import defaultdict
-from datetime import timedelta
-from decimal import Decimal
-
+from campaignflow.optimizer.constants import DEADLINE_THRESHOLD, SLACK_THRESHOLD
 from campaignflow.optimizer.models import Risk
 from campaignflow.tasks.enums import TaskStatus
 
-
 class CampaignRiskAnalyzer:
-    DEADLINE_THRESHOLD = timedelta(hours=48)
-    SLACK_THRESHOLD = Decimal("2.00")
-    EXCLUDED_STATUSES = {TaskStatus.COMPLETED, TaskStatus.CANCELLED}
-
-    RISK_PRIORITY = {
-        Risk.LOW: 1,
-        Risk.MEDIUM: 2,
-        Risk.HIGH: 3,
-        Risk.CRITICAL: 4,
-    }
+    DEADLINE_THRESHOLD = DEADLINE_THRESHOLD
+    SLACK_THRESHOLD = SLACK_THRESHOLD
+    EXCLUDED_STATUSES = frozenset({TaskStatus.COMPLETED, TaskStatus.CANCELLED})
+    RISK_PRIORITY = {Risk.LOW: 1, Risk.MEDIUM: 2, Risk.HIGH: 3, Risk.CRITICAL: 4}
 
     @staticmethod
     def is_scheduled(task):
-        return (
-            task.planned_start is not None
-            and task.planned_end is not None
-            and task.planned_start <= task.planned_end
-        )
+        return task.planned_start is not None and task.planned_end is not None and task.planned_start <= task.planned_end
 
     @staticmethod
     def create_factor(*, code, risk, message, recommendation, task_ids=None):
-        task_ids = sorted(set(task_ids or []), key=str)
-
-        return {
-            "code": code,
-            "risk": risk,
-            "message": message,
-            "recommendation": recommendation,
-            "task_ids": task_ids,
-            "affected_tasks_count": len(task_ids),
-        }
+        ids = sorted(set(task_ids or []), key=str)
+        return {'code': code, 'risk': risk, 'message': message, 'recommendation': recommendation, 'task_ids': ids, 'affected_tasks_count': len(ids)}
 
     @classmethod
     def get_overall_risk(cls, *, factors):
-        return max(
-            (factor["risk"] for factor in factors),
-            key=lambda risk: cls.RISK_PRIORITY[risk],
-            default=Risk.LOW,
-        )
+        return max((f['risk'] for f in factors), key=cls.RISK_PRIORITY.__getitem__, default=Risk.LOW)
 
     @classmethod
-    def analyze(cls, *, campaign, tasks, dependencies, optimization_run,
-                optimization_stale, now):
+    def analyze(cls, *, campaign, tasks, dependencies, optimization_run, optimization_stale, now):
         tasks = list(tasks)
-        active_tasks = [task for task in tasks if task.status not in cls.EXCLUDED_STATUSES]
-        active_task_ids = {task.id for task in active_tasks}
-        task_map = {task.id: task for task in tasks}
-
-        overdue_tasks = []
-        approaching_deadline_tasks = []
-        critical_overdue_tasks = []
-        unscheduled_tasks = []
-        unassigned_tasks = []
-        critical_low_slack_tasks = []
-
-        blockers_by_task = defaultdict(set)
+        active = [t for t in tasks if t.status not in cls.EXCLUDED_STATUSES]
+        active_ids = {t.id for t in active}
+        task_map = {t.id: t for t in tasks}
+        scheduled = [t for t in active if cls.is_scheduled(t)]
+        unscheduled = [t.id for t in active if not cls.is_scheduled(t)]
+        unassigned = [t.id for t in active if t.assignee_id is None]
+        overdue = [t.id for t in active if t.due_at is not None and t.due_at < now]
+        approaching = [t.id for t in active if t.due_at is not None and now <= t.due_at <= now + cls.DEADLINE_THRESHOLD]
+        critical = [t.id for t in active if t.is_critical]
+        critical_overdue = [pk for pk in overdue if task_map[pk].is_critical]
+        low_slack = [t.id for t in active if t.is_critical and t.slack_hours is not None and t.slack_hours <= cls.SLACK_THRESHOLD]
+        missing_due = [t.id for t in active if t.due_at is None]
+        exceeds_due = [t.id for t in scheduled if t.due_at is not None and t.planned_end > t.due_at]
+        blockers = defaultdict(set)
+        for dep in dependencies:
+            predecessor = task_map.get(dep.depends_on_task_id)
+            if dep.task_id in active_ids and predecessor is not None and predecessor.status != TaskStatus.COMPLETED:
+                blockers[dep.task_id].add(predecessor.id)
+        critical_blocked = [pk for pk in blockers if task_map[pk].is_critical]
+        schedule_end = max((t.planned_end for t in scheduled), default=None)
         factors = []
-
-        for task in active_tasks:
-            if not cls.is_scheduled(task):
-                unscheduled_tasks.append(task.id)
-
-            if task.assignee_id is None:
-                unassigned_tasks.append(task.id)
-
-            if task.due_at is not None:
-                if task.due_at < now:
-                    overdue_tasks.append(task.id)
-
-                    if task.is_critical:
-                        critical_overdue_tasks.append(task.id)
-
-                elif task.due_at <= now + cls.DEADLINE_THRESHOLD:
-                    approaching_deadline_tasks.append(task.id)
-
-            if (
-                task.is_critical
-                and task.slack_hours is not None
-                and task.slack_hours <= cls.SLACK_THRESHOLD
-            ):
-                critical_low_slack_tasks.append(task.id)
-
-        for dependency in dependencies:
-            if dependency.task_id not in active_task_ids:
-                continue
-
-            predecessor = task_map.get(dependency.depends_on_task_id)
-
-            if predecessor is not None and predecessor.status != TaskStatus.COMPLETED:
-                blockers_by_task[dependency.task_id].add(predecessor.id)
-
-        blocked_tasks = list(blockers_by_task)
-        critical_blocked_tasks = [pk for pk in blocked_tasks if task_map[pk].is_critical]
-        regular_blocked_tasks = [pk for pk in blocked_tasks if not task_map[pk].is_critical]
-        regular_overdue_tasks = [pk for pk in overdue_tasks if not task_map[pk].is_critical]
-
-        scheduled_tasks = [task for task in active_tasks if cls.is_scheduled(task)]
-        schedule_end = max((task.planned_end for task in scheduled_tasks), default=None)
-
-        if campaign.launch_at is not None and campaign.launch_at < now and active_tasks:
-            factors.append(cls.create_factor(
-                code="CAMPAIGN_OVERDUE",
-                risk=Risk.CRITICAL,
-                message="The campaign deadline has passed while unfinished tasks remain.",
-                recommendation="Review the campaign deadline and prioritize unfinished tasks.",
-                task_ids=active_task_ids,
-            ))
-
-        if (
-            campaign.launch_at is not None
-            and schedule_end is not None
-            and schedule_end > campaign.launch_at
-        ):
-            exceeding_tasks = [
-                task.id for task in scheduled_tasks
-                if task.planned_end > campaign.launch_at
-            ]
-
-            factors.append(cls.create_factor(
-                code="SCHEDULE_EXCEEDS_DEADLINE",
-                risk=Risk.CRITICAL,
-                message="The planned completion date exceeds the campaign deadline.",
-                recommendation="Run a new optimization and review task assignments.",
-                task_ids=exceeding_tasks,
-            ))
-
-        if critical_overdue_tasks:
-            factors.append(cls.create_factor(
-                code="CRITICAL_TASK_OVERDUE",
-                risk=Risk.CRITICAL,
-                message="Critical tasks are overdue.",
-                recommendation="Prioritize overdue critical tasks.",
-                task_ids=critical_overdue_tasks,
-            ))
-
-        if regular_overdue_tasks:
-            factors.append(cls.create_factor(
-                code="TASK_OVERDUE",
-                risk=Risk.HIGH,
-                message="Unfinished tasks are overdue.",
-                recommendation="Review task deadlines and progress.",
-                task_ids=regular_overdue_tasks,
-            ))
-
-        if critical_blocked_tasks:
-            factors.append(cls.create_factor(
-                code="CRITICAL_TASK_BLOCKED",
-                risk=Risk.HIGH,
-                message="Critical tasks have unfinished dependencies.",
-                recommendation="Resolve dependencies blocking critical tasks.",
-                task_ids=critical_blocked_tasks,
-            ))
-
-        if critical_low_slack_tasks:
-            factors.append(cls.create_factor(
-                code="CRITICAL_LOW_SLACK",
-                risk=Risk.HIGH,
-                message="Critical tasks have insufficient slack hours.",
-                recommendation="Monitor critical tasks and avoid additional delays.",
-                task_ids=critical_low_slack_tasks,
-            ))
-
-        if optimization_stale:
-            factors.append(cls.create_factor(
-                code="STALE_OPTIMIZATION",
-                risk=Risk.MEDIUM,
-                message="The latest applied optimization is outdated.",
-                recommendation="Generate a new optimization preview.",
-            ))
-
-        if regular_blocked_tasks:
-            factors.append(cls.create_factor(
-                code="TASK_BLOCKED",
-                risk=Risk.MEDIUM,
-                message="Tasks have unfinished dependencies.",
-                recommendation="Complete prerequisite tasks first.",
-                task_ids=regular_blocked_tasks,
-            ))
-
-        if approaching_deadline_tasks:
-            factors.append(cls.create_factor(
-                code="DEADLINE_APPROACHING",
-                risk=Risk.MEDIUM,
-                message="Task deadlines are approaching within 48 hours.",
-                recommendation="Review task progress and remaining work.",
-                task_ids=approaching_deadline_tasks,
-            ))
-
-        if unscheduled_tasks:
-            factors.append(cls.create_factor(
-                code="UNSCHEDULED_TASK",
-                risk=Risk.MEDIUM,
-                message="Unfinished tasks have no valid schedule.",
-                recommendation="Schedule unfinished tasks or run campaign optimization.",
-                task_ids=unscheduled_tasks,
-            ))
-
-        if unassigned_tasks:
-            factors.append(cls.create_factor(
-                code="UNASSIGNED_TASK",
-                risk=Risk.MEDIUM,
-                message="Unfinished tasks have no assignee.",
-                recommendation="Assign available team members to unfinished tasks.",
-                task_ids=unassigned_tasks,
-            ))
-
-        if campaign.launch_at is None:
-            factors.append(cls.create_factor(
-                code="NO_CAMPAIGN_DEADLINE",
-                risk=Risk.MEDIUM,
-                message="The campaign has no launch date.",
-                recommendation="Define a campaign deadline.",
-            ))
-
-        if not tasks:
-            factors.append(cls.create_factor(
-                code="NO_CAMPAIGN_TASKS",
-                risk=Risk.MEDIUM,
-                message="The campaign has no tasks to analyze.",
-                recommendation="Create campaign tasks before evaluating scheduling risks.",
-            ))
-
-        factors.sort(key=lambda factor: (-cls.RISK_PRIORITY[factor["risk"]], factor["code"]))
-
-        completed_count = sum(task.status == TaskStatus.COMPLETED for task in tasks)
-        cancelled_count = sum(task.status == TaskStatus.CANCELLED for task in tasks)
-        progress_total = len(tasks) - cancelled_count
-
-        progress_percentage = (
-            round(completed_count / progress_total * 100, 2)
-            if progress_total else None
-        )
-
-        remaining_hours = (
-            round((campaign.launch_at - now).total_seconds() / 3600, 2)
-            if campaign.launch_at is not None else None
-        )
-
-        affected_task_ids = {
-            task_id
-            for factor in factors
-            for task_id in factor["task_ids"]
-        }
-
-        critical_tasks = [task for task in active_tasks if task.is_critical]
-
-        missing_due_date_count = sum(task.due_at is None for task in active_tasks)
-
-        data_complete = (
-            bool(tasks)
-            and campaign.launch_at is not None
-            and not unscheduled_tasks
-            and not missing_due_date_count
-            and not unassigned_tasks
-        )
-
-        return {
-            "campaign_id": campaign.id,
-            "campaign_revision": campaign.revision,
-            "analyzed_at": now,
-            "risk": cls.get_overall_risk(factors=factors),
-            "data_complete": data_complete,
-            "launch_at": campaign.launch_at,
-            "remaining_hours": remaining_hours,
-            "planned_completion_at": schedule_end,
-            "progress_percentage": progress_percentage,
-            "optimization": {
-                "run_id": optimization_run.id if optimization_run else None,
-                "risk": optimization_run.risk if optimization_run else None,
-                "applied_at": optimization_run.applied_at if optimization_run else None,
-                "available": optimization_run is not None,
-                "stale": optimization_stale,
-            },
-            "summary": {
-                "total_tasks": len(tasks),
-                "active_tasks": len(active_tasks),
-                "completed_tasks": completed_count,
-                "cancelled_tasks": cancelled_count,
-                "scheduled_tasks": len(scheduled_tasks),
-                "unscheduled_tasks": len(unscheduled_tasks),
-                "unassigned_tasks": len(unassigned_tasks),
-                "overdue_tasks": len(overdue_tasks),
-                "approaching_deadline_tasks": len(approaching_deadline_tasks),
-                "blocked_tasks": len(blocked_tasks),
-                "critical_tasks": len(critical_tasks),
-                "critical_overdue_tasks": len(critical_overdue_tasks),
-                "critical_blocked_tasks": len(critical_blocked_tasks),
-                "critical_low_slack_tasks": len(critical_low_slack_tasks),
-                "affected_tasks": len(affected_task_ids),
-                "risk_factors": len(factors),
-            },
-            "factors": factors,
-            "blocked_tasks": [
-                {
-                    "task_id": task_id,
-                    "blocked_by": sorted(blocker_ids, key=str),
-                    "is_critical": task_map[task_id].is_critical,
-                }
-                for task_id, blocker_ids in sorted(
-                    blockers_by_task.items(), key=lambda item: str(item[0])
-                )
-            ],
-            "recommendations": list(dict.fromkeys(
-                factor["recommendation"] for factor in factors
-            )),
-        }
+        def add(code, risk, message, recommendation, ids=None, *, condition=None):
+            if condition if condition is not None else bool(ids):
+                factors.append(cls.create_factor(code=code, risk=risk, message=message, recommendation=recommendation, task_ids=ids))
+        add('CAMPAIGN_OVERDUE', Risk.CRITICAL, 'The campaign deadline has passed while unfinished tasks remain.', 'Review the campaign deadline and prioritize unfinished tasks.', active_ids, condition=campaign.launch_at is not None and campaign.launch_at < now and bool(active))
+        add('SCHEDULE_EXCEEDS_DEADLINE', Risk.CRITICAL, 'The planned completion date exceeds the campaign deadline.', 'Run a new optimization and review task assignments.', [t.id for t in scheduled if campaign.launch_at is not None and t.planned_end > campaign.launch_at])
+        add('CRITICAL_TASK_OVERDUE', Risk.CRITICAL, 'Critical tasks are overdue.', 'Prioritize overdue critical tasks.', critical_overdue)
+        add('TASK_OVERDUE', Risk.HIGH, 'Unfinished tasks are overdue.', 'Review task deadlines and progress.', [pk for pk in overdue if not task_map[pk].is_critical])
+        add('CRITICAL_TASK_BLOCKED', Risk.HIGH, 'Critical tasks have unfinished dependencies.', 'Resolve dependencies blocking critical tasks.', critical_blocked)
+        add('CRITICAL_LOW_SLACK', Risk.HIGH, 'Critical tasks have insufficient slack hours.', 'Monitor critical tasks and avoid additional delays.', low_slack)
+        add('STALE_OPTIMIZATION', Risk.MEDIUM, 'The latest applied optimization is outdated.', 'Generate a new optimization preview.', condition=optimization_stale)
+        add('TASK_BLOCKED', Risk.MEDIUM, 'Tasks have unfinished dependencies.', 'Complete prerequisite tasks first.', [pk for pk in blockers if not task_map[pk].is_critical])
+        add('DEADLINE_APPROACHING', Risk.MEDIUM, 'Task deadlines are approaching within 48 hours.', 'Review task progress and remaining work.', approaching)
+        add('UNSCHEDULED_TASK', Risk.MEDIUM, 'Unfinished tasks have no valid schedule.', 'Schedule unfinished tasks or run campaign optimization.', unscheduled)
+        add('UNASSIGNED_TASK', Risk.MEDIUM, 'Unfinished tasks have no assignee.', 'Assign available team members to unfinished tasks.', unassigned)
+        add('NO_CAMPAIGN_DEADLINE', Risk.MEDIUM, 'The campaign has no launch date.', 'Define a campaign deadline.', condition=campaign.launch_at is None)
+        add('NO_CAMPAIGN_TASKS', Risk.MEDIUM, 'The campaign has no tasks to analyze.', 'Create campaign tasks before evaluating scheduling risks.', condition=not tasks)
+        add('TASK_MISSING_DEADLINE', Risk.MEDIUM, 'Unfinished tasks have no deadline.', 'Define task deadlines.', missing_due)
+        add('TASK_SCHEDULE_EXCEEDS_DEADLINE', Risk.HIGH, 'Tasks are scheduled beyond their deadlines.', 'Review task schedules and deadlines.', exceeds_due)
+        factors.sort(key=lambda f: (-cls.RISK_PRIORITY[f['risk']], f['code']))
+        completed = sum(t.status == TaskStatus.COMPLETED for t in tasks)
+        cancelled = sum(t.status == TaskStatus.CANCELLED for t in tasks)
+        total = len(tasks) - cancelled
+        affected = {pk for f in factors for pk in f['task_ids']}
+        return {'campaign_id': campaign.id, 'campaign_revision': campaign.revision, 'analyzed_at': now, 'risk': cls.get_overall_risk(factors=factors), 'data_complete': bool(tasks) and campaign.launch_at is not None and not unscheduled and not missing_due and not unassigned, 'launch_at': campaign.launch_at, 'remaining_hours': round((campaign.launch_at-now).total_seconds()/3600, 2) if campaign.launch_at is not None else None, 'planned_completion_at': schedule_end, 'progress_percentage': round(completed/total*100, 2) if total else None,
+                'optimization': {'run_id': optimization_run.id if optimization_run else None, 'risk': optimization_run.risk if optimization_run else None, 'applied_at': optimization_run.applied_at if optimization_run else None, 'available': optimization_run is not None, 'stale': optimization_stale},
+                'summary': {'total_tasks': len(tasks), 'active_tasks': len(active), 'completed_tasks': completed, 'cancelled_tasks': cancelled, 'scheduled_tasks': len(scheduled), 'unscheduled_tasks': len(unscheduled), 'unassigned_tasks': len(unassigned), 'overdue_tasks': len(overdue), 'approaching_deadline_tasks': len(approaching), 'blocked_tasks': len(blockers), 'critical_tasks': len(critical), 'critical_overdue_tasks': len(critical_overdue), 'critical_blocked_tasks': len(critical_blocked), 'critical_low_slack_tasks': len(low_slack), 'affected_tasks': len(affected), 'risk_factors': len(factors)}, 'factors': factors, 'blocked_tasks': [{'task_id': pk, 'blocked_by': sorted(ids, key=str), 'is_critical': task_map[pk].is_critical} for pk, ids in sorted(blockers.items(), key=lambda item: str(item[0]))], 'recommendations': list(dict.fromkeys(f['recommendation'] for f in factors))}
