@@ -601,3 +601,160 @@ class DocumentRestoreApi(DocumentBaseApi):
             document=document,
             membership=membership,
         )
+
+class DocumentEditingBaseApi(PrivateApi):
+
+    @staticmethod
+    def editing_response(*, result, status_code=status.HTTP_200_OK):
+        serializer = DocumentEditingOutputSerializer(result)
+
+        return Response(serializer.data, status=status_code)
+
+
+class DocumentEditorConfigApi(DocumentEditingBaseApi):
+
+    def get(self, request, workspace_id):
+        result = DocumentEditingService.get_config(
+            workspace_id=workspace_id,
+            user=request.user,
+        )
+
+        return Response(result)
+
+
+class DocumentContentApi(DocumentEditingBaseApi):
+
+    def get(self, request, workspace_id, document_id):
+        result = DocumentEditingService.get_content(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            user=request.user,
+        )
+
+        return self.editing_response(result=result)
+
+    def patch(self, request, workspace_id, document_id):
+        serializer = DocumentContentUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        result = DocumentEditingService.update_content(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            user=request.user,
+            **serializer.validated_data,
+        )
+
+        return self.editing_response(result=result)
+
+
+class DocumentSectionCreateApi(DocumentEditingBaseApi):
+
+    def post(self, request, workspace_id, document_id):
+        serializer = DocumentSectionCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        result = DocumentEditingService.add_section(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            user=request.user,
+            **serializer.validated_data,
+        )
+
+        return self.editing_response(
+            result=result,
+            status_code=status.HTTP_201_CREATED,
+        )
+
+
+class DocumentSectionDetailsApi(DocumentEditingBaseApi):
+
+    def patch(self, request, workspace_id, document_id, section_id):
+        serializer = DocumentSectionUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        result = DocumentEditingService.update_section(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            section_id=section_id,
+            user=request.user,
+            **serializer.validated_data,
+        )
+
+        return self.editing_response(result=result)
+
+    def delete(self, request, workspace_id, document_id, section_id):
+        serializer = DocumentSectionDeleteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        result = DocumentEditingService.remove_section(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            section_id=section_id,
+            user=request.user,
+            **serializer.validated_data,
+        )
+
+        return self.editing_response(result=result)
+
+
+class DocumentSectionDefinitionApi(DocumentEditingBaseApi):
+
+    def patch(self, request, workspace_id, document_id, section_id):
+        serializer = DocumentSectionDefinitionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        result = DocumentEditingService.update_definition(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            section_id=section_id,
+            user=request.user,
+            **serializer.validated_data,
+        )
+
+        return self.editing_response(result=result)
+
+
+class DocumentSectionReorderApi(DocumentEditingBaseApi):
+
+    def patch(self, request, workspace_id, document_id):
+        serializer = DocumentSectionReorderSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        result = DocumentEditingService.reorder_sections(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            user=request.user,
+            **serializer.validated_data,
+        )
+
+        return self.editing_response(result=result)
+
+
+class DocumentAutosaveApi(DocumentEditingBaseApi):
+
+    def post(self, request, workspace_id, document_id):
+        serializer = DocumentContentUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        result = DocumentEditingService.autosave(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            user=request.user,
+            **serializer.validated_data,
+        )
+
+        return self.editing_response(result=result)
+
+
+class DocumentValidationApi(DocumentEditingBaseApi):
+
+    def get(self, request, workspace_id, document_id):
+        result = DocumentEditingService.get_validation(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            user=request.user,
+        )
+
+        serializer = DocumentValidationOutputSerializer(result)
+
+        return Response(serializer.data)

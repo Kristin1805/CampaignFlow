@@ -1103,7 +1103,8 @@ class DocumentService:
     @transaction.atomic
     def change_status(cls, *, workspace_id, document_id, user, status):
         membership = cls.get_membership(
-            workspace_id=workspace_id, user=user,
+            workspace_id=workspace_id,
+            user=user,
         )
 
         document = cls.get_document(
@@ -1126,10 +1127,23 @@ class DocumentService:
 
         if status not in allowed:
             raise ValidationError({
-                "status": (
-                    f"Invalid transition from {document.status} to {status}."
-                ),
+                "status": f"Invalid transition from {document.status} to {status}.",
             })
+
+        if status == DocumentStatus.COMPLETED:
+            result = DocumentCompletionValidator.validate(
+                structure=document.structure_snapshot,
+                content=document.content,
+            )
+
+            if not result["is_complete"]:
+                raise ValidationError({
+                    "code": "document_incomplete",
+                    "message": "Complete all required document fields first.",
+                    "missing_sections": result["missing_sections"],
+                    "missing_fields": result["missing_fields"],
+                    "errors": result["errors"],
+                })
 
         document.status = status
         document.updated_by = user
@@ -1140,7 +1154,6 @@ class DocumentService:
         )
 
         return document, membership
-
     @classmethod
     @transaction.atomic
     def archive(cls, *, workspace_id, document_id, user):
@@ -1206,3 +1219,322 @@ class DocumentService:
             )
 
         return document, membership
+
+class DocumentEditingService:
+
+    @staticmethod
+    def validate_version(*, document, expected_updated_at):
+        if expected_updated_at is None or timezone.is_naive(expected_updated_at):
+            raise ValidationError({
+                "expected_updated_at": "An aware timestamp is required.",
+            })
+
+        current = document.updated_at.astimezone(datetime_timezone.utc)
+        expected = expected_updated_at.astimezone(datetime_timezone.utc)
+
+        if current != expected:
+            raise DocumentEditingConflict(document=document)
+
+    @classmethod
+    def get_locked_document(
+        cls, *, workspace_id, document_id, user,
+        expected_updated_at, structure_edit=False,
+    ):
+        membership = DocumentService.get_membership(
+            workspace_id=workspace_id,
+            user=user,
+        )
+
+        document = DocumentService.get_document(
+            membership=membership,
+            document_id=document_id,
+            lock=True,
+        )
+
+        if structure_edit:
+            DocumentPermission.require_structure_edit(
+                membership=membership,
+                document=document,
+            )
+        else:
+            DocumentPermission.require_content_edit(
+                membership=membership,
+                document=document,
+            )
+
+        cls.validate_version(
+            document=document,
+            expected_updated_at=expected_updated_at,
+        )
+
+        return document, membership
+
+    @staticmethod
+    def save_editor(*, document, editor, user):
+        editor.validate()
+
+        changed_fields = []
+
+        if document.structure_snapshot != editor.structure:
+            document.structure_snapshot = editor.structure
+            changed_fields.append("structure_snapshot")
+
+        if document.content != editor.content:
+            document.content = editor.content
+            changed_fields.append("content")
+
+        if not changed_fields:
+            return False
+
+        document.updated_by = user
+
+        DocumentService.save_document(
+            document=document,
+            update_fields=[
+                *changed_fields,
+                "updated_by",
+                "updated_at",
+            ],
+        )
+
+        return True
+
+    @staticmethod
+    def build_response(*, document, membership, changed=False):
+        return {
+            "document_id": document.id,
+            "structure_snapshot": document.structure_snapshot,
+            "content": document.content,
+            "updated_at": document.updated_at,
+            "changed": changed,
+            "actions": DocumentPermission.get_actions(
+                membership=membership,
+                document=document,
+            ),
+        }
+
+    @classmethod
+    def get_config(cls, *, workspace_id, user):
+        DocumentService.get_membership(
+            workspace_id=workspace_id,
+            user=user,
+        )
+
+        return DocumentEditorConfig.get_config()
+
+    @classmethod
+    def get_content(cls, *, workspace_id, document_id, user):
+        document, membership = DocumentService.get_details(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            user=user,
+        )
+
+        return cls.build_response(
+            document=document,
+            membership=membership,
+        )
+
+    @classmethod
+    @transaction.atomic
+    def update_content(
+        cls, *, workspace_id, document_id, user,
+        expected_updated_at, sections,
+    ):
+        document, membership = cls.get_locked_document(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            user=user,
+            expected_updated_at=expected_updated_at,
+        )
+
+        editor = DocumentEditor(document=document)
+
+        editor.update_sections(sections=sections)
+
+        changed = cls.save_editor(
+            document=document,
+            editor=editor,
+            user=user,
+        )
+
+        return cls.build_response(
+            document=document,
+            membership=membership,
+            changed=changed,
+        )
+
+    @classmethod
+    def update_section(
+        cls, *, workspace_id, document_id, section_id,
+        user, expected_updated_at, value,
+    ):
+        return cls.update_content(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            user=user,
+            expected_updated_at=expected_updated_at,
+            sections={section_id: value},
+        )
+
+    @classmethod
+    @transaction.atomic
+    def add_section(
+        cls, *, workspace_id, document_id, user,
+        expected_updated_at, definition, position=None,
+    ):
+        document, membership = cls.get_locked_document(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            user=user,
+            expected_updated_at=expected_updated_at,
+            structure_edit=True,
+        )
+
+        editor = DocumentEditor(document=document)
+
+        editor.add_section(
+            definition=definition,
+            position=position,
+        )
+
+        changed = cls.save_editor(
+            document=document,
+            editor=editor,
+            user=user,
+        )
+
+        return cls.build_response(
+            document=document,
+            membership=membership,
+            changed=changed,
+        )
+
+    @classmethod
+    @transaction.atomic
+    def update_definition(
+        cls, *, workspace_id, document_id, section_id,
+        user, expected_updated_at, definition, confirm=False,
+    ):
+        document, membership = cls.get_locked_document(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            user=user,
+            expected_updated_at=expected_updated_at,
+            structure_edit=True,
+        )
+
+        editor = DocumentEditor(document=document)
+
+        editor.update_definition(
+            section_id=section_id,
+            definition=definition,
+            confirm=confirm,
+        )
+
+        changed = cls.save_editor(
+            document=document,
+            editor=editor,
+            user=user,
+        )
+
+        return cls.build_response(
+            document=document,
+            membership=membership,
+            changed=changed,
+        )
+
+    @classmethod
+    @transaction.atomic
+    def remove_section(
+        cls, *, workspace_id, document_id, section_id,
+        user, expected_updated_at, confirm=False,
+    ):
+        document, membership = cls.get_locked_document(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            user=user,
+            expected_updated_at=expected_updated_at,
+            structure_edit=True,
+        )
+
+        editor = DocumentEditor(document=document)
+
+        editor.remove_section(
+            section_id=section_id,
+            confirm=confirm,
+        )
+
+        changed = cls.save_editor(
+            document=document,
+            editor=editor,
+            user=user,
+        )
+
+        return cls.build_response(
+            document=document,
+            membership=membership,
+            changed=changed,
+        )
+
+    @classmethod
+    @transaction.atomic
+    def reorder_sections(
+        cls, *, workspace_id, document_id, user,
+        expected_updated_at, section_ids,
+    ):
+        document, membership = cls.get_locked_document(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            user=user,
+            expected_updated_at=expected_updated_at,
+            structure_edit=True,
+        )
+
+        editor = DocumentEditor(document=document)
+
+        editor.reorder_sections(section_ids=section_ids)
+
+        changed = cls.save_editor(
+            document=document,
+            editor=editor,
+            user=user,
+        )
+
+        return cls.build_response(
+            document=document,
+            membership=membership,
+            changed=changed,
+        )
+
+    @classmethod
+    def autosave(
+        cls, *, workspace_id, document_id, user,
+        expected_updated_at, sections,
+    ):
+        return cls.update_content(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            user=user,
+            expected_updated_at=expected_updated_at,
+            sections=sections,
+        )
+
+    @classmethod
+    def get_validation(cls, *, workspace_id, document_id, user):
+        document, membership = DocumentService.get_details(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            user=user,
+        )
+
+        result = DocumentCompletionValidator.validate(
+            structure=document.structure_snapshot,
+            content=document.content,
+        )
+
+        return {
+            "document_id": document.id,
+            "updated_at": document.updated_at,
+            **result,
+        }

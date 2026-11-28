@@ -25,7 +25,9 @@ from campaignflow.documents.apis import (
     DocumentDuplicateApi,
     DocumentStatusApi,
     DocumentArchiveApi,
-    DocumentRestoreApi,
+    DocumentRestoreApi, DocumentSectionCreateApi, DocumentSectionReorderApi, DocumentEditorConfigApi,
+    DocumentContentApi, DocumentValidationApi, DocumentSectionDefinitionApi, DocumentSectionDetailsApi,
+    DocumentAutosaveApi,
 )
 
 PREFIX = "workspaces/<uuid:workspace_id>/document-templates/"
@@ -60,9 +62,14 @@ urlpatterns = [
     path(DOCUMENT_PREFIX + "<uuid:document_id>/archive/", DocumentArchiveApi.as_view(), name="document-archive"),
     path(DOCUMENT_PREFIX + "<uuid:document_id>/restore/", DocumentRestoreApi.as_view(), name="document-restore"),
 
-    path(
-        "workspaces/<uuid:workspace_id>/campaigns/<uuid:campaign_id>/documents/",
-        DocumentListApi.as_view(),
-        name="campaign-document-list",
-    ),
+    path("workspaces/<uuid:workspace_id>/campaigns/<uuid:campaign_id>/documents/",DocumentListApi.as_view(), name="campaign-document-list",),
+
+    path(DOCUMENT_PREFIX + "editor-config/", DocumentEditorConfigApi.as_view(), name="document-editor-config",),
+    path(DOCUMENT_PREFIX + "<uuid:document_id>/content/", DocumentContentApi.as_view(), name="document-content",),
+    path(DOCUMENT_PREFIX + "<uuid:document_id>/sections/", DocumentSectionCreateApi.as_view(), name="document-section-create",),
+    path(DOCUMENT_PREFIX + "<uuid:document_id>/sections/reorder/", DocumentSectionReorderApi.as_view(), name="document-section-reorder",),
+    path(DOCUMENT_PREFIX + "<uuid:document_id>/sections/<slug:section_id>/", DocumentSectionDetailsApi.as_view(), name="document-section-details",),
+    path(DOCUMENT_PREFIX + "<uuid:document_id>/sections/<slug:section_id>/definition/", DocumentSectionDefinitionApi.as_view(), name="document-section-definition",),
+    path(DOCUMENT_PREFIX + "<uuid:document_id>/autosave/", DocumentAutosaveApi.as_view(), name="document-autosave",),
+    path(DOCUMENT_PREFIX + "<uuid:document_id>/validation/", DocumentValidationApi.as_view(), name="document-validation",),
 ]
