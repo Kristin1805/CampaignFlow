@@ -1,4 +1,7 @@
 import json
+from campaignflow.documents import constants as C
+from campaignflow.documents.enums import DocumentVersionStorageType, DocumentVersionOperationType, DocumentVersionEntityType, DocumentVersionChangeType
+from campaignflow.documents.models import DocumentVersion, DocumentVersionChange
 from datetime import date, datetime
 
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -551,7 +554,7 @@ class DocumentListOutputSerializer(serializers.ModelSerializer):
             "template_version", "title", "description", "category",
             "owner", "status", "period_start", "period_end",
             "created_by", "updated_by", "is_archived", "archived_at",
-            "created_at", "updated_at", "revision", "actions",
+            "created_at", "updated_at", "revision", "latest_version", "actions",
         )
 
         read_only_fields = fields
@@ -772,8 +775,6 @@ class DocumentTableMutationSerializer(PayloadLimitedSerializer):
 
 class DocumentTableDeleteSerializer(DocumentTableMutationSerializer):
 
-    expected_updated_at = DocumentAwareDateTimeField()
-    expected_revision = serializers.IntegerField(min_value=1, required=False)
     confirm = serializers.BooleanField(default=False)
 
 
@@ -785,7 +786,6 @@ class DocumentTableColumnsUpdateSerializer(DocumentTableMutationSerializer):
         max_length=MAX_TABLE_COLUMNS,
     )
 
-    settings = serializers.DictField(required=False)
     confirm = serializers.BooleanField(default=False)
 
     def validate(self, attrs):
@@ -850,12 +850,7 @@ class DocumentTableRowUpdateSerializer(DocumentTableRowDeleteSerializer):
 
 
 class DocumentTableRowDuplicateSerializer(DocumentTableRowDeleteSerializer):
-
-    position = serializers.IntegerField(
-        min_value=0,
-        max_value=MAX_DOCUMENT_TABLE_ROWS,
-        required=False,
-    )
+    pass
 
 
 class DocumentTableRowReferenceSerializer(StrictSerializer):
@@ -1208,148 +1203,124 @@ class DocumentTableBulkRowUpdateItemSerializer(DocumentTableBulkRowDeleteItemSer
     values = serializers.DictField(child=serializers.JSONField(allow_null=True), allow_empty=False)
 
 
-class DocumentTableBulkDeleteSerializer(DocumentTableMutationSerializer):
-    rows = DocumentTableBulkRowDeleteItemSerializer(many=True, allow_empty=False, max_length=MAX_TABLE_BULK_ROWS)
+# Document version history
 
-    def validate_rows(self, rows):
-        ids = [row["row_id"] for row in rows]
-        if len(ids) != len(set(ids)):
-            raise serializers.ValidationError("Duplicate row identifiers.")
-        return rows
-
-
-class DocumentTableBulkUpdateSerializer(DocumentTableBulkDeleteSerializer):
-    rows = DocumentTableBulkRowUpdateItemSerializer(many=True, allow_empty=False, max_length=MAX_TABLE_BULK_ROWS)
-
-    def validate_rows(self, rows):
-        rows = super().validate_rows(rows)
-        if sum(len(row["values"]) for row in rows) > MAX_TABLE_BULK_CELLS:
-            raise serializers.ValidationError("Too many cells.")
-        return rows
-
-
-class DocumentTableFilterSerializer(StrictSerializer):
-    column_id = TableColumnIdentifierField()
-    operator = serializers.ChoiceField(choices=TableFilterOperator.choices)
-    value = serializers.JSONField(required=False, allow_null=True)
+class DocumentVersionFilterSerializer(StrictSerializer):
+    version_number = serializers.IntegerField(min_value=1, required=False)
+    version_from = serializers.IntegerField(min_value=1, required=False)
+    version_to = serializers.IntegerField(min_value=1, required=False)
+    operation_type = serializers.ChoiceField(choices=DocumentVersionOperationType.choices, required=False)
+    storage_type = serializers.ChoiceField(choices=DocumentVersionStorageType.choices, required=False)
+    created_by_id = serializers.UUIDField(required=False)
+    restored_from_id = serializers.UUIDField(required=False)
+    is_restoration = serializers.BooleanField(required=False)
+    created_from = serializers.DateField(required=False)
+    created_to = serializers.DateField(required=False)
+    ordering = serializers.ChoiceField(choices=C.DOCUMENT_VERSION_ORDERING_FIELDS, default=C.DOCUMENT_VERSION_DEFAULT_ORDERING)
+    page = serializers.IntegerField(min_value=1, required=False)
+    page_size = serializers.IntegerField(min_value=1, max_value=C.DOCUMENT_VERSION_MAX_PAGE_SIZE, required=False)
 
     def validate(self, attrs):
-        if attrs["operator"] in {"is_empty", "is_not_empty"}:
-            if "value" in attrs:
-                raise serializers.ValidationError({"value": "This operator does not accept a value."})
-        elif "value" not in attrs:
-            raise serializers.ValidationError({"value": "This operator requires a value."})
-        elif attrs["operator"] in {"between", "in"}:
-            value = attrs["value"]
-            if not isinstance(value, list) or not value or len(value) > MAX_TABLE_BULK_ROWS or (attrs["operator"] == "between" and len(value) != 2):
-                raise serializers.ValidationError({"value": "Invalid operand list."})
+        for start, end in (("version_from", "version_to"), ("created_from", "created_to")):
+            if start in attrs and end in attrs and attrs[start] > attrs[end]:
+                raise serializers.ValidationError({end: "End cannot precede start."})
+        if attrs.get("created_to") == date.max:
+            raise serializers.ValidationError({"created_to": "End date is outside the supported range."})
+        if attrs.get("is_restoration") is False and "restored_from_id" in attrs:
+            raise serializers.ValidationError({"is_restoration": "Conflicting restoration filters."})
         return attrs
 
 
-class DocumentTableSortSerializer(StrictSerializer):
-    column_id = TableColumnIdentifierField()
-    direction = serializers.ChoiceField(choices=("asc", "desc"), default="asc")
+class DocumentVersionChangeFilterSerializer(StrictSerializer):
+    entity_type = serializers.ChoiceField(choices=DocumentVersionEntityType.choices, required=False)
+    operation_type = serializers.ChoiceField(choices=DocumentVersionChangeType.choices, required=False)
+    entity_id = serializers.CharField(max_length=C.MAX_DOCUMENT_VERSION_ENTITY_ID_LENGTH, required=False)
+    section_id = IdentifierField(required=False)
+    table_id = serializers.UUIDField(required=False)
+    row_id = serializers.UUIDField(required=False)
+    column_id = IdentifierField(required=False)
+    page = serializers.IntegerField(min_value=1, required=False)
+    page_size = serializers.IntegerField(min_value=1, max_value=C.DOCUMENT_VERSION_CHANGE_MAX_PAGE_SIZE, required=False)
 
 
-class DocumentTableQuerySerializer(StrictSerializer):
-    filters = DocumentTableFilterSerializer(many=True, required=False, max_length=MAX_TABLE_FILTERS)
-    sorting = DocumentTableSortSerializer(many=True, required=False, max_length=MAX_TABLE_SORT_FIELDS)
-    search = serializers.CharField(required=False, allow_blank=True, max_length=255)
-    page = serializers.IntegerField(required=False, min_value=1)
-    page_size = serializers.IntegerField(required=False, min_value=1, max_value=TABLE_MAX_PAGE_SIZE)
+class DocumentVersionListSerializer(serializers.ModelSerializer):
+    document_id = serializers.UUIDField(read_only=True)
+    created_by_id = serializers.ReadOnlyField()
+    restored_from_id = serializers.UUIDField(read_only=True, allow_null=True)
 
-    def validate_sorting(self, sorting):
-        ids = [item["column_id"] for item in sorting]
-        if len(ids) != len(set(ids)):
-            raise serializers.ValidationError("Duplicate sort columns.")
-        return sorting
-
-
-class DocumentTableAggregationItemSerializer(StrictSerializer):
-    column_id = TableColumnIdentifierField()
-    operation = serializers.ChoiceField(choices=TableAggregationType.choices)
-
-
-class DocumentTableAggregationSerializer(StrictSerializer):
-    aggregations = DocumentTableAggregationItemSerializer(many=True, allow_empty=False, max_length=MAX_TABLE_COLUMNS)
-    filters = DocumentTableFilterSerializer(many=True, required=False, max_length=MAX_TABLE_FILTERS)
-    search = serializers.CharField(required=False, allow_blank=True, max_length=255)
-
-    def validate_aggregations(self, items):
-        keys = [(item["column_id"], item["operation"]) for item in items]
-        if len(keys) != len(set(keys)):
-            raise serializers.ValidationError("Duplicate aggregations.")
-        return items
-
-
-class DocumentTableCreateSerializer(DocumentEditingInputSerializer):
-    definition = serializers.DictField(allow_empty=False)
-    position = serializers.IntegerField(required=False, min_value=0, allow_null=True)
-
-    def validate_definition(self, definition):
-        try:
-            DocumentTemplateValidator.validate_section(definition, "section")
-        except DjangoValidationError as exc:
-            raise serializers.ValidationError(exc.messages) from exc
-        if definition.get("type") != "table":
-            raise serializers.ValidationError("Expected a table section.")
-        return definition
-
-
-class DocumentTableDeleteSerializer(DocumentTableMutationSerializer):
-    confirm = serializers.BooleanField(default=False)
-
-
-class DocumentTableColumnsUpdateSerializer(DocumentTableMutationSerializer):
-    columns = serializers.ListField(child=serializers.DictField(allow_empty=False), allow_empty=False, max_length=MAX_TABLE_COLUMNS)
-    confirm = serializers.BooleanField(default=False)
-
-
-class DocumentTableRowDuplicateSerializer(DocumentTableRowDeleteSerializer):
-    pass
-
-
-class DocumentTableRowsReorderSerializer(DocumentTableMutationSerializer):
-    rows = DocumentTableBulkRowDeleteItemSerializer(many=True, allow_empty=False, max_length=MAX_DOCUMENT_TABLE_ROWS)
-
-    def validate_rows(self, rows):
-        ids = [row["row_id"] for row in rows]
-        if len(ids) != len(set(ids)):
-            raise serializers.ValidationError("Duplicate row identifiers.")
-        return rows
-
-
-class DocumentTablePasteSerializer(DocumentTableBulkUpdateSerializer):
-    pass
-
-
-class DocumentTablePreferenceSerializer(StrictSerializer):
-    visible_columns = serializers.ListField(child=TableColumnIdentifierField(), required=False, max_length=MAX_TABLE_COLUMNS)
-    column_order = serializers.ListField(child=TableColumnIdentifierField(), required=False, max_length=MAX_TABLE_COLUMNS)
-    column_widths = serializers.DictField(child=serializers.IntegerField(min_value=TABLE_MIN_COLUMN_WIDTH, max_value=TABLE_MAX_COLUMN_WIDTH), required=False)
-    sorting = DocumentTableSortSerializer(many=True, required=False, max_length=MAX_TABLE_SORT_FIELDS)
-    filters = DocumentTableFilterSerializer(many=True, required=False, max_length=MAX_TABLE_FILTERS)
-    page_size = serializers.IntegerField(required=False, min_value=1, max_value=TABLE_MAX_PAGE_SIZE)
-
-    def validate(self, attrs):
-        if not attrs:
-            raise serializers.ValidationError("At least one preference is required.")
-        for key in ("visible_columns", "column_order"):
-            values = attrs.get(key, [])
-            if len(values) != len(set(values)):
-                raise serializers.ValidationError({key: "Duplicate column identifiers."})
-        widths = attrs.get("column_widths", {})
-        if len(widths) > MAX_TABLE_COLUMNS:
-            raise serializers.ValidationError({"column_widths": "Too many columns."})
-        for key in widths:
-            TableColumnIdentifierField().run_validation(key)
-        if "sorting" in attrs:
-            DocumentTableQuerySerializer().validate_sorting(attrs["sorting"])
-        return attrs
-
-
-class DocumentTablePreferenceOutputSerializer(serializers.ModelSerializer):
     class Meta:
-        model = DocumentTablePreference
-        fields = ("visible_columns", "column_order", "column_widths", "sorting", "filters", "page_size")
+        model = DocumentVersion
+        fields = ("id", "document_id", "version_number", "document_revision", "storage_type", "operation_type", "summary", "description", "change_count", "schema_version", "created_by_id", "restored_from_id", "created_at")
         read_only_fields = fields
+
+
+class DocumentVersionOutputSerializer(DocumentVersionListSerializer):
+    pass
+
+
+class DocumentVersionChangeOutputSerializer(serializers.Serializer):
+    sequence = serializers.IntegerField()
+    entity_type = serializers.ChoiceField(choices=DocumentVersionEntityType.choices)
+    operation_type = serializers.ChoiceField(choices=DocumentVersionChangeType.choices)
+    entity_id = serializers.CharField()
+    parent_entity_id = serializers.CharField(allow_blank=True)
+    section_id = serializers.CharField(allow_blank=True)
+    table_id = serializers.UUIDField(allow_null=True)
+    row_id = serializers.UUIDField(allow_null=True)
+    column_id = serializers.CharField(allow_blank=True)
+    field_name = serializers.CharField(allow_blank=True)
+    path = serializers.ListField(child=serializers.CharField())
+    previous_value = serializers.JSONField(allow_null=True)
+    new_value = serializers.JSONField(allow_null=True)
+    previous_exists = serializers.BooleanField()
+    new_exists = serializers.BooleanField()
+
+
+class DocumentVersionContentFilterSerializer(StrictSerializer):
+    table_id = serializers.UUIDField(required=False)
+    page = serializers.IntegerField(min_value=1, required=False)
+    page_size = serializers.IntegerField(min_value=1, max_value=C.DOCUMENT_VERSION_ROW_MAX_PAGE_SIZE, required=False)
+
+    def validate(self, attrs):
+        if "table_id" not in attrs and ("page" in attrs or "page_size" in attrs):
+            raise serializers.ValidationError({"table_id": "Select a table to paginate rows."})
+        return attrs
+
+
+class DocumentVersionCompareSerializer(StrictSerializer):
+    source_version_id = serializers.UUIDField()
+    target_version_id = serializers.UUIDField()
+    page = serializers.IntegerField(min_value=1, required=False)
+    page_size = serializers.IntegerField(min_value=1, max_value=C.DOCUMENT_VERSION_COMPARISON_MAX_PAGE_SIZE, required=False)
+
+
+class DocumentVersionCheckpointSerializer(StrictSerializer):
+    expected_revision = serializers.IntegerField(min_value=1)
+    expected_version = serializers.IntegerField(min_value=0)
+    summary = serializers.CharField(max_length=C.MAX_DOCUMENT_VERSION_SUMMARY_LENGTH, required=False, allow_blank=True, default="")
+    description = serializers.CharField(max_length=C.MAX_DOCUMENT_VERSION_DESCRIPTION_LENGTH, required=False, allow_blank=True, default="")
+
+
+class DocumentVersionRestorePreviewSerializer(StrictSerializer):
+    pass
+
+
+class DocumentVersionRestoreSerializer(DocumentVersionCheckpointSerializer):
+    preview_token = serializers.CharField(max_length=4096, trim_whitespace=False)
+    confirm = serializers.BooleanField(default=False)
+
+
+class DocumentVersionRestorePreviewOutputSerializer(serializers.Serializer):
+    document_id = serializers.UUIDField()
+    target_version = serializers.DictField()
+    expected_revision = serializers.IntegerField()
+    expected_version = serializers.IntegerField()
+    can_restore = serializers.BooleanField()
+    errors = serializers.JSONField()
+    invalid_references = serializers.JSONField()
+    comparison = serializers.JSONField(allow_null=True)
+    comparison_truncated = serializers.BooleanField()
+    target_table_count = serializers.IntegerField()
+    target_row_count = serializers.IntegerField()
+    preview_token = serializers.CharField(allow_null=True)
+    expires_in = serializers.IntegerField()

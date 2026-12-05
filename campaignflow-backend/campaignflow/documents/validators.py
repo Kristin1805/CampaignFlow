@@ -9,6 +9,7 @@ from django.core.exceptions import ValidationError
 from django.core.validators import URLValidator
 from django.utils.dateparse import parse_datetime
 
+from campaignflow.documents import constants as C
 from campaignflow.documents.constants import (
     MAX_TEMPLATE_SECTIONS, MAX_TABLE_COLUMNS, MAX_SECTION_FIELDS,
     MAX_SELECTION_OPTIONS, MAX_TEMPLATE_STRUCTURE_BYTES,
@@ -24,7 +25,8 @@ from campaignflow.documents.constants import (
     MAX_TABLE_MUTATION_BYTES,
 )
 from campaignflow.documents.enums import (
-    DocumentSectionType, DocumentFieldType,
+    DocumentSectionType, DocumentFieldType, DocumentStatus, DocumentTemplateCategory,
+    DocumentVersionEntityType, DocumentVersionChangeType,
     TableAggregationType, TableFilterOperator, TableReferenceType,
 )
 from campaignflow.documents.placeholders import DocumentPlaceholderRegistry
@@ -1217,3 +1219,171 @@ class DocumentCompletionValidator:
             "missing_fields": missing_fields,
             "errors": errors,
         }
+
+class DocumentVersionValidator:
+    """Validate history envelopes separately from current restoration rules."""
+
+    @staticmethod
+    def require_keys(value, keys, path):
+        DocumentTemplateValidator.validate_keys(value, keys, path)
+        if set(value) != set(keys):
+            raise ValidationError(f"{path}: Missing required fields.")
+
+    @staticmethod
+    def validate_integer(value, path, minimum=0, maximum=2 ** 63 - 1):
+        if type(value) is not int or not minimum <= value <= maximum:
+            raise ValidationError(f"{path}: Invalid integer.")
+
+    @staticmethod
+    def validate_uuid(value, path):
+        try:
+            if not isinstance(value, str) or str(UUID(value)) != value:
+                raise ValueError
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValidationError(f"{path}: Expected a canonical UUID string.") from exc
+
+    @classmethod
+    def validate_metadata(cls, metadata):
+        cls.require_keys(metadata, C.DOCUMENT_VERSION_METADATA_FIELDS, "metadata")
+        validate_json_size(metadata, C.MAX_DOCUMENT_VERSION_METADATA_BYTES, "metadata")
+        validator = DocumentTemplateValidator
+        validator.validate_string(metadata["title"], "metadata.title", max_length=255)
+        if not isinstance(metadata["description"], str):
+            validator.fail("metadata.description", "Expected a string.")
+        if metadata["category"] not in DocumentTemplateCategory.values:
+            validator.fail("metadata.category", "Unsupported category.")
+        if metadata["status"] not in DocumentStatus.values:
+            validator.fail("metadata.status", "Unsupported status.")
+        for field in C.DOCUMENT_VERSION_METADATA_REFERENCE_FIELDS:
+            if metadata[field] is not None:
+                cls.validate_uuid(metadata[field], f"metadata.{field}")
+        dates = []
+        for field in ("period_start", "period_end"):
+            value = metadata[field]
+            validator.validate_default(value, DocumentFieldType.DATE, f"metadata.{field}")
+            dates.append(date.fromisoformat(value) if value is not None else None)
+        validate_document_period(period_start=dates[0], period_end=dates[1])
+        validator.validate_boolean(metadata["is_archived"], "metadata.is_archived")
+        validator.validate_default(metadata["archived_at"], DocumentFieldType.DATETIME, "metadata.archived_at")
+        if metadata["is_archived"] != (metadata["archived_at"] is not None):
+            validator.fail("metadata.archived_at", "Inconsistent archive state.")
+        return metadata
+
+    @classmethod
+    def validate_state(cls, state, *, for_restore=False):
+        cls.require_keys(state, C.DOCUMENT_VERSION_STATE_KEYS, "state")
+        if type(state["schema_version"]) is not int or state["schema_version"] not in C.DOCUMENT_HISTORY_SUPPORTED_SCHEMA_VERSIONS:
+            raise ValidationError("Unsupported history schema version.")
+        cls.validate_metadata(state["metadata"])
+        validate_json_size(state["structure"], C.MAX_DOCUMENT_VERSION_STRUCTURE_BYTES, "structure")
+        validate_json_size(state["content"], C.MAX_DOCUMENT_VERSION_CONTENT_BYTES, "content")
+        validate_document_content(structure=state["structure"], content=state["content"])
+        tables = state["tables"]
+        if not isinstance(tables, dict) or len(tables) > C.MAX_DOCUMENT_VERSION_TABLES:
+            raise ValidationError("Invalid historical table collection.")
+        definitions = {section["id"]: section for section in state["structure"]["sections"] if section["type"] == DocumentSectionType.TABLE}
+        table_ids, row_ids, section_ids = set(), set(), set()
+        total_rows = 0
+        completion_tables = {}
+        for table_id, table in tables.items():
+            cls.require_keys(table, C.DOCUMENT_VERSION_TABLE_STATE_KEYS, "table")
+            cls.validate_uuid(table_id, "table.id")
+            if table_id != table["id"] or table_id in table_ids:
+                raise ValidationError("Inconsistent historical table identifier.")
+            table_ids.add(table_id)
+            section_id = table["section_id"]
+            DocumentTemplateValidator.validate_identifier(section_id, "table.section_id")
+            if section_id not in definitions or section_id in section_ids:
+                raise ValidationError("Inconsistent historical table section.")
+            section_ids.add(section_id)
+            cls.validate_integer(table["schema_revision"], "table.schema_revision", minimum=1)
+            for field in ("created_at", "updated_at"):
+                DocumentTemplateValidator.validate_default(table[field], DocumentFieldType.DATETIME, f"table.{field}")
+            if not isinstance(table["settings"], dict):
+                raise ValidationError("Table settings must be an object.")
+            validate_json_size({"columns": table["columns"], "settings": table["settings"]}, C.MAX_DOCUMENT_VERSION_TABLE_SCHEMA_BYTES, "table.schema")
+            DocumentTableValidator.validate_columns(columns=table["columns"], settings=table["settings"])
+            # Runtime formulas may be stored in settings rather than in columns.
+            expected = definitions[section_id]["columns"]
+            actual = table["columns"]
+            if [{k: v for k, v in col.items() if k != "formula"} for col in expected] != [{k: v for k, v in col.items() if k != "formula"} for col in actual]:
+                raise ValidationError("Historical table columns do not match document structure.")
+            if DocumentTableValidator.get_formulas(columns=expected) != DocumentTableValidator.get_formulas(columns=actual, settings=table["settings"]):
+                raise ValidationError("Historical formula definitions do not match document structure.")
+            rows = table["rows"]
+            if not isinstance(rows, dict) or len(rows) > C.MAX_DOCUMENT_VERSION_TABLE_ROWS:
+                raise ValidationError("Invalid historical row collection.")
+            total_rows += len(rows)
+            if total_rows > C.MAX_DOCUMENT_VERSION_TOTAL_ROWS:
+                raise ValidationError("Historical document row limit exceeded.")
+            for row_id, row in rows.items():
+                cls.require_keys(row, C.DOCUMENT_VERSION_ROW_STATE_KEYS, "row")
+                cls.validate_uuid(row_id, "row.id")
+                if row_id != row["id"] or row_id in row_ids:
+                    raise ValidationError("Inconsistent historical row identifier.")
+                row_ids.add(row_id)
+                cls.validate_integer(row["position"], "row.position")
+                cls.validate_integer(row["revision"], "row.revision", minimum=1)
+                for field in ("created_at", "updated_at"):
+                    DocumentTemplateValidator.validate_default(row[field], DocumentFieldType.DATETIME, f"row.{field}")
+                DocumentTableValidator.validate_row(columns=actual, values=row["values"])
+            if for_restore:
+                completion_tables[section_id] = {"columns": actual, "settings": table["settings"], "rows": rows.values()}
+        if section_ids != set(definitions):
+            raise ValidationError("Historical table sections are incomplete.")
+        if for_restore and state["metadata"]["status"] == DocumentStatus.COMPLETED:
+            result = DocumentCompletionValidator.validate(structure=state["structure"], content=state["content"], tables=completion_tables)
+            if not result["is_complete"]:
+                raise ValidationError("The restored completed document must satisfy required fields.")
+        return state
+
+    @classmethod
+    def validate_change(cls, change):
+        cls.require_keys(change, C.DOCUMENT_VERSION_CHANGE_FIELDS, "change")
+        cls.validate_integer(change["sequence"], "change.sequence", minimum=1)
+        entity_type, operation = change["entity_type"], change["operation_type"]
+        if entity_type not in DocumentVersionEntityType.values or operation not in DocumentVersionChangeType.values:
+            raise ValidationError("Unsupported historical change type.")
+        validator = DocumentTemplateValidator
+        for field in ("entity_id", "parent_entity_id", "section_id", "column_id", "field_name"):
+            validator.validate_string(change[field], f"change.{field}", max_length=C.MAX_DOCUMENT_VERSION_ENTITY_ID_LENGTH, allow_blank=field != "entity_id")
+        for field in ("table_id", "row_id"):
+            if change[field] is not None:
+                cls.validate_uuid(change[field], f"change.{field}")
+        if entity_type in C.DOCUMENT_VERSION_TABLE_ENTITY_TYPES and change["table_id"] is None:
+            raise ValidationError("Historical table identifier is required.")
+        if entity_type in C.DOCUMENT_VERSION_ROW_ENTITY_TYPES and change["row_id"] is None:
+            raise ValidationError("Historical row identifier is required.")
+        if entity_type in C.DOCUMENT_VERSION_COLUMN_ENTITY_TYPES and not change["column_id"]:
+            raise ValidationError("Historical column identifier is required.")
+        path = change["path"]
+        if not isinstance(path, list) or not path or len(path) > C.MAX_DOCUMENT_VERSION_PATH_DEPTH:
+            raise ValidationError("Invalid historical change path.")
+        for item in path:
+            validator.validate_string(item, "change.path", max_length=C.MAX_DOCUMENT_VERSION_PATH_ITEM_LENGTH)
+        if path[0] not in {"metadata", "structure", "content", "tables"}:
+            raise ValidationError("Unsupported historical change root.")
+        for prefix in ("previous", "new"):
+            exists, value = change[f"{prefix}_exists"], change[f"{prefix}_value"]
+            validator.validate_boolean(exists, f"change.{prefix}_exists")
+            if not exists and value is not None:
+                raise ValidationError("Absent historical values must be null.")
+            validate_json_size(value, C.MAX_DOCUMENT_VERSION_CHANGE_VALUE_BYTES, f"change.{prefix}_value")
+        expected = {DocumentVersionChangeType.CREATE: (False, True), DocumentVersionChangeType.DELETE: (True, False), DocumentVersionChangeType.UPDATE: (True, True), DocumentVersionChangeType.REORDER: (True, True)}
+        if (change["previous_exists"], change["new_exists"]) != expected[operation]:
+            raise ValidationError("Historical change existence flags do not match operation.")
+        return change
+
+    @classmethod
+    def validate_delta(cls, changes):
+        if not isinstance(changes, list) or not 1 <= len(changes) <= C.MAX_DOCUMENT_VERSION_DELTA_CHANGES:
+            raise ValidationError("Invalid historical delta change count.")
+        total_bytes = 2
+        for sequence, change in enumerate(changes, start=1):
+            cls.validate_change(change)
+            if change["sequence"] != sequence:
+                raise ValidationError("Historical change sequence is not contiguous.")
+            total_bytes += validate_json_size(change, C.MAX_DOCUMENT_VERSION_DELTA_BYTES, "change") + (1 if sequence > 1 else 0)
+            if total_bytes > C.MAX_DOCUMENT_VERSION_DELTA_BYTES:
+                raise ValidationError("Historical delta size limit exceeded.")
+        return changes

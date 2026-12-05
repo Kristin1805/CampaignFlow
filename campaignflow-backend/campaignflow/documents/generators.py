@@ -1,42 +1,28 @@
 from collections import defaultdict
 from copy import deepcopy
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework.exceptions import ValidationError
 
-from campaignflow.documents.constants import (
-    SECTION_FIELD_TYPES,
-    MAX_DOCUMENT_TABLE_ROWS,
-    MAX_DOCUMENT_TOTAL_ROWS,
-)
-from campaignflow.documents.enums import (
-    DocumentSectionType,
-    DocumentFieldType,
-)
+from campaignflow.documents.constants import (SECTION_FIELD_TYPES, MAX_DOCUMENT_TABLE_ROWS, MAX_DOCUMENT_TOTAL_ROWS)
+from campaignflow.documents.enums import (DocumentSectionType, DocumentFieldType)
 from campaignflow.documents.formulas import TableFormulaEngine
 from campaignflow.documents.resolvers import DocumentPlaceholderResolver
 from campaignflow.documents.rich_text import RichTextContent
 from campaignflow.documents.selectors import DocumentReferenceSelector
-from campaignflow.documents.validators import (
-    DocumentTemplateValidator,
-    DocumentTableValidator,
-    validate_document_content,
-)
+from campaignflow.documents.validators import (DocumentTemplateValidator, DocumentTableValidator, validate_document_content)
 
 
 class DocumentGenerator:
+    REFERENCE_BATCH_SIZE = 500
 
     def __init__(self, *, campaign, populate_placeholders=True, period_start=None, period_end=None):
         self.campaign = campaign
         self.workspace = campaign.workspace
         self.populate_placeholders = populate_placeholders
 
-        self.resolver = DocumentPlaceholderResolver(
-            campaign=campaign,
-            period_start=period_start,
-            period_end=period_end,
-        )
+        self.resolver = DocumentPlaceholderResolver(campaign=campaign, period_start=period_start, period_end=period_end)
 
         self.resolved_placeholders = set()
         self.unresolved_placeholders = set()
@@ -111,24 +97,19 @@ class DocumentGenerator:
         if field_type == DocumentFieldType.RICH_TEXT:
             return RichTextContent.normalize(value)
 
+        if field_type == DocumentFieldType.REFERENCE and value is not None:
+            return str(UUID(str(value)))
+
         return deepcopy(value)
 
     def validate_generated_value(self, *, value, definition, path):
         try:
-            DocumentTemplateValidator.validate_default(
-                value,
-                definition["type"],
-                path,
-                definition.get("options"),
-            )
+            DocumentTemplateValidator.validate_default(value, definition["type"], path, definition.get("options"))
 
             return True
 
         except DjangoValidationError:
-            self.record_warning(
-                path=path,
-                message="Source value is incompatible with the field type.",
-            )
+            self.record_warning(path=path, message="Source value is incompatible with the field type.")
 
             return False
 
@@ -138,14 +119,7 @@ class DocumentGenerator:
         if field_type == DocumentFieldType.CALCULATED:
             return None
 
-        value = self.normalize_value(
-            value=definition.get(
-                "default", self.get_empty_value(field_type),
-            ),
-            field_type=field_type,
-        )
-
-        candidate = None
+        value = self.normalize_value(value=definition.get("default", self.get_empty_value(field_type)), field_type=field_type)
         placeholder = definition.get("placeholder")
 
         if self.populate_placeholders:
@@ -156,18 +130,11 @@ class DocumentGenerator:
                 candidate = source.get(definition["id"])
 
         if not self.is_empty(candidate):
-            if self.validate_generated_value(
-                value=candidate, definition=definition, path=path,
-            ):
-                value = self.normalize_value(
-                    value=candidate, field_type=field_type,
-                )
+            if self.validate_generated_value(value=candidate, definition=definition, path=path):
+                value = self.normalize_value(value=candidate, field_type=field_type)
 
         if track_empty and self.is_empty(value):
-            self.record_empty_field(
-                path=path,
-                required=definition.get("required", False),
-            )
+            self.record_empty_field(path=path, required=definition.get("required", False))
 
         return value
 
@@ -226,11 +193,7 @@ class DocumentGenerator:
         if formulas:
             settings["formulas"] = deepcopy(formulas)
 
-        DocumentTableValidator.validate_columns(
-            columns=columns,
-            settings=settings,
-            require_formulas=True,
-        )
+        DocumentTableValidator.validate_columns(columns=columns, settings=settings, require_formulas=True)
 
         return columns, settings
 
@@ -241,10 +204,7 @@ class DocumentGenerator:
         if not formulas:
             return None
 
-        return TableFormulaEngine(
-            columns=columns,
-            formulas=formulas,
-        )
+        return TableFormulaEngine(columns=columns, formulas=formulas)
 
     def generate_table_row(self, *, section, source, position, columns=None):
         if not isinstance(source, dict):
@@ -265,17 +225,9 @@ class DocumentGenerator:
             column_id = column["id"]
             path = f"{section['id']}.rows.{row_id}.{column_id}"
 
-            values[column_id] = self.generate_field(
-                definition=column,
-                path=path,
-                source=source,
-                track_empty=False,
-            )
+            values[column_id] = self.generate_field(definition=column, path=path, source=source, track_empty=False)
 
-        DocumentTableValidator.validate_row(
-            columns=columns,
-            values=values,
-        )
+        DocumentTableValidator.validate_row(columns=columns, values=values)
 
         return {
             "id": row_id,
@@ -290,28 +242,17 @@ class DocumentGenerator:
         if columns is None:
             columns = section["columns"]
 
-        self.validate_table_row_count(
-            section_id=section_id,
-            row_count=len(sources),
-        )
+        self.validate_table_row_count(section_id=section_id, row_count=len(sources))
 
         rows = [
-            self.generate_table_row(
-                section=section,
-                source=source,
-                position=position,
-                columns=columns,
-            )
+            self.generate_table_row(section=section, source=source, position=position, columns=columns)
             for position, source in enumerate(sources)
         ]
 
         self.total_generated_rows += len(rows)
 
         if not rows:
-            self.record_empty_field(
-                path=section_id,
-                required=section.get("required", False),
-            )
+            self.record_empty_field(path=section_id, required=section.get("required", False))
 
         return rows
 
@@ -322,17 +263,12 @@ class DocumentGenerator:
             if section["type"] != DocumentSectionType.TABLE:
                 continue
 
-            columns, settings = self.prepare_table_schema(
-                section=section,
-            )
+            columns, settings = self.prepare_table_schema(section=section)
 
             tables[section["id"]] = {
                 "columns": columns,
                 "settings": settings,
-                "rows": self.generate_table(
-                    section=section,
-                    columns=columns,
-                ),
+                "rows": self.generate_table(section=section, columns=columns),
             }
 
         self.validate_table_references(tables=tables)
@@ -363,9 +299,7 @@ class DocumentGenerator:
                     if value is None:
                         continue
 
-                    references[column["reference_type"]].add(
-                        str(value),
-                    )
+                    references[column["reference_type"]].add(str(value))
 
         return references
 
@@ -373,13 +307,12 @@ class DocumentGenerator:
         existing_references = {}
 
         for reference_type, reference_ids in references.items():
-            existing_references[reference_type] = (
-                DocumentReferenceSelector.get_existing_ids(
-                    workspace=self.workspace,
-                    reference_type=reference_type,
-                    reference_ids=reference_ids,
-                )
-            )
+            ids = sorted(reference_ids)
+            existing = set()
+            for offset in range(0, len(ids), self.REFERENCE_BATCH_SIZE):
+                batch = ids[offset:offset + self.REFERENCE_BATCH_SIZE]
+                existing.update(str(value) for value in DocumentReferenceSelector.get_existing_ids(workspace=self.workspace, reference_type=reference_type, reference_ids=batch))
+            existing_references[reference_type] = existing
 
         return existing_references
 
@@ -389,9 +322,7 @@ class DocumentGenerator:
         if not references:
             return
 
-        existing_references = self.get_existing_references(
-            references=references,
-        )
+        existing_references = self.get_existing_references(references=references)
 
         for section_id, table in tables.items():
             reference_columns = [
@@ -414,29 +345,18 @@ class DocumentGenerator:
                     if value is None:
                         continue
 
-                    valid_ids = existing_references.get(
-                        reference_type, set(),
-                    )
+                    valid_ids = existing_references.get(reference_type, set())
 
                     if str(value) not in valid_ids:
                         values[column_id] = None
 
-                        self.record_warning(
-                            path=f"{section_id}.rows.{row['id']}.{column_id}",
-                            message=(
-                                "Reference is unavailable in the "
-                                "current workspace."
-                            ),
-                        )
+                        self.record_warning(path=f"{section_id}.rows.{row['id']}.{column_id}", message=("Reference is unavailable in the " "current workspace."))
 
     def finalize_table_rows(self, *, tables):
         for section_id, table in tables.items():
             columns = table["columns"]
 
-            engine = self.get_formula_engine(
-                columns=columns,
-                settings=table["settings"],
-            )
+            engine = self.get_formula_engine(columns=columns, settings=table["settings"])
 
             for row in table["rows"]:
                 values = row["values"]
@@ -444,10 +364,7 @@ class DocumentGenerator:
                 if engine is not None:
                     values = engine.recalculate(values=values)
 
-                DocumentTableValidator.validate_row(
-                    columns=columns,
-                    values=values,
-                )
+                DocumentTableValidator.validate_row(columns=columns, values=values)
 
                 row["values"] = values
 
@@ -455,10 +372,7 @@ class DocumentGenerator:
                     column_id = column["id"]
 
                     if self.is_empty(values.get(column_id)):
-                        self.record_empty_field(
-                            path=f"{section_id}.rows.{row['id']}.{column_id}",
-                            required=column.get("required", False),
-                        )
+                        self.record_empty_field(path=f"{section_id}.rows.{row['id']}.{column_id}", required=column.get("required", False))
 
     def generate_section(self, *, section):
         section_id = section["id"]
@@ -472,10 +386,7 @@ class DocumentGenerator:
 
         if section_type == DocumentSectionType.KEY_VALUE:
             return {
-                field["id"]: self.generate_field(
-                    definition=field,
-                    path=f"{section_id}.{field['id']}",
-                )
+                field["id"]: self.generate_field(definition=field, path=f"{section_id}.{field['id']}")
                 for field in section["fields"]
             }
 
@@ -510,21 +421,15 @@ class DocumentGenerator:
     def generate(self, *, structure):
         self.reset()
 
-        snapshot = deepcopy(structure)
-
         try:
-            DocumentTemplateValidator.validate(snapshot)
+            DocumentTemplateValidator.validate(structure)
+            snapshot = deepcopy(structure)
 
             content = self.generate_content(snapshot=snapshot)
 
-            validate_document_content(
-                structure=snapshot,
-                content=content,
-            )
+            validate_document_content(structure=snapshot, content=content)
 
-            tables = self.generate_tables(
-                sections=snapshot["sections"],
-            )
+            tables = self.generate_tables(sections=snapshot["sections"])
 
         except DjangoValidationError as exc:
             raise ValidationError({
@@ -535,12 +440,8 @@ class DocumentGenerator:
             "structure_snapshot": snapshot,
             "content": content,
             "tables": tables,
-            "resolved_placeholders": sorted(
-                self.resolved_placeholders,
-            ),
-            "unresolved_placeholders": sorted(
-                self.unresolved_placeholders,
-            ),
+            "resolved_placeholders": sorted(self.resolved_placeholders),
+            "unresolved_placeholders": sorted(self.unresolved_placeholders),
             "empty_fields": deepcopy(self.empty_fields),
             "warnings": deepcopy(self.warnings),
         }

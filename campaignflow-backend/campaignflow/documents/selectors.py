@@ -18,13 +18,14 @@ from campaignflow.tasks.models import Task
 from django.db.models import Q
 from rest_framework.exceptions import NotFound
 
-from campaignflow.documents.constants import TEMPLATE_ORDERING_FIELDS
-from campaignflow.documents.enums import DocumentTemplateStatus
+from campaignflow.documents.constants import TEMPLATE_ORDERING_FIELDS, DOCUMENT_VERSION_DEFAULT_ORDERING, DOCUMENT_VERSION_ORDERING_FIELDS, DOCUMENT_VERSION_SNAPSHOT_ROW_BATCH_SIZE
+from campaignflow.documents.exceptions import DocumentVersionNotFound
+from campaignflow.documents.enums import DocumentTemplateStatus, DocumentVersionStorageType
 from campaignflow.campaigns.models import Campaign
 from campaignflow.documents.models import (
     Document,
     DocumentTemplate,
-    DocumentTemplateVersion,
+    DocumentTemplateVersion, DocumentVersion, DocumentVersionChange, DocumentVersionSnapshot, DocumentVersionSnapshotTable, DocumentVersionSnapshotRow,
 )
 from campaignflow.organization.models import WorkspaceMember
 
@@ -546,3 +547,98 @@ class DocumentTableSelector:
         table = cls.get_table(workspace=workspace, document_id=document_id, table_id=table_id, include_archived=include_archived)
         qs = DocumentTablePreference.objects.filter(table_id=table.id, user=user)
         return (qs.select_for_update(of=('self',)) if lock else qs).first()
+
+class DocumentVersionSelector:
+    @staticmethod
+    def get_base_queryset(*, workspace, document_id):
+        return DocumentVersion.objects.filter(document_id=document_id, document__campaign__workspace=workspace, document__campaign__is_archived=False)
+
+    @classmethod
+    def get_versions(cls, *, workspace, document_id, filters=None):
+        filters = filters or {}
+        qs = cls.get_base_queryset(workspace=workspace, document_id=document_id)
+        for field in ('version_number', 'operation_type', 'storage_type', 'created_by_id', 'restored_from_id'):
+            if filters.get(field) is not None:
+                qs = qs.filter(**{field: filters[field]})
+        for key, lookup in (('version_from', 'version_number__gte'), ('version_to', 'version_number__lte')):
+            if filters.get(key) is not None:
+                qs = qs.filter(**{lookup: filters[key]})
+        if filters.get('is_restoration') is not None:
+            qs = qs.filter(restored_from__isnull=not filters['is_restoration'])
+        if filters.get('created_from') is not None:
+            qs = qs.filter(created_at__gte=datetime.combine(filters['created_from'], time.min, tzinfo=ZoneInfo(workspace.timezone)))
+        if filters.get('created_to') is not None and filters['created_to'] != date.max:
+            qs = qs.filter(created_at__lt=datetime.combine(filters['created_to'] + timedelta(days=1), time.min, tzinfo=ZoneInfo(workspace.timezone)))
+        ordering = filters.get('ordering', DOCUMENT_VERSION_DEFAULT_ORDERING)
+        if ordering not in DOCUMENT_VERSION_ORDERING_FIELDS:
+            raise ValidationError({'ordering': 'Unsupported version ordering.'})
+        return qs.select_related('created_by', 'restored_from').order_by(ordering, 'id')
+
+    @classmethod
+    def get_version(cls, *, workspace, document_id, version_id):
+        version = cls.get_base_queryset(workspace=workspace, document_id=document_id).select_related('created_by', 'restored_from').filter(id=version_id).first()
+        if version is None:
+            raise DocumentVersionNotFound(document_id=document_id, version_id=version_id)
+        return version
+
+    @classmethod
+    def get_version_by_number(cls, *, workspace, document_id, version_number):
+        return cls.get_base_queryset(workspace=workspace, document_id=document_id).filter(version_number=version_number).first()
+
+    @classmethod
+    def get_latest_version(cls, *, workspace, document_id):
+        return cls.get_base_queryset(workspace=workspace, document_id=document_id).order_by('-version_number').first()
+
+    @classmethod
+    def get_nearest_snapshot(cls, *, workspace, document_id, version_number):
+        return cls.get_base_queryset(workspace=workspace, document_id=document_id).filter(version_number__lte=version_number, storage_type=DocumentVersionStorageType.SNAPSHOT).order_by('-version_number').first()
+
+    @classmethod
+    def get_replay_versions(cls, *, workspace, document_id, after_version, through_version):
+        # Do not filter by storage type: reconstruction must detect unexpected records and gaps.
+        return cls.get_base_queryset(workspace=workspace, document_id=document_id).filter(version_number__gt=after_version, version_number__lte=through_version).order_by('version_number')
+
+    @classmethod
+    def get_changes(cls, *, workspace, document_id, version_id, filters=None):
+        filters = filters or {}
+        versions = cls.get_base_queryset(workspace=workspace, document_id=document_id).filter(id=version_id).order_by()
+        qs = DocumentVersionChange.objects.filter(version__in=versions)
+        for field in ('entity_type', 'operation_type', 'entity_id', 'section_id', 'table_id', 'row_id', 'column_id'):
+            if filters.get(field) is not None:
+                qs = qs.filter(**{field: filters[field]})
+        return qs.order_by('sequence')
+
+    @classmethod
+    def get_replay_changes(cls, *, workspace, document_id, after_version, through_version):
+        versions = cls.get_replay_versions(workspace=workspace, document_id=document_id, after_version=after_version, through_version=through_version).order_by()
+        return DocumentVersionChange.objects.filter(version__in=versions).order_by('version__version_number', 'sequence')
+
+    @classmethod
+    def get_snapshot(cls, *, workspace, document_id, version_id):
+        versions = cls.get_base_queryset(workspace=workspace, document_id=document_id).filter(id=version_id, storage_type=DocumentVersionStorageType.SNAPSHOT).order_by()
+        return DocumentVersionSnapshot.objects.filter(version__in=versions).first()
+
+    @classmethod
+    def get_snapshot_tables(cls, *, workspace, document_id, version_id):
+        versions = cls.get_base_queryset(workspace=workspace, document_id=document_id).filter(id=version_id, storage_type=DocumentVersionStorageType.SNAPSHOT).order_by()
+        return DocumentVersionSnapshotTable.objects.filter(snapshot__version__in=versions).order_by('section_id', 'table_id')
+
+    @classmethod
+    def get_snapshot_rows(cls, *, workspace, document_id, version_id, table_id=None):
+        tables = cls.get_snapshot_tables(workspace=workspace, document_id=document_id, version_id=version_id).order_by()
+        if table_id is not None:
+            tables = tables.filter(table_id=table_id)
+        return DocumentVersionSnapshotRow.objects.filter(snapshot_table__in=tables).order_by('snapshot_table_id', 'position', 'row_id')
+
+    @classmethod
+    def iter_snapshot_rows(cls, *, workspace, document_id, version_id, table_id=None):
+        return cls.get_snapshot_rows(workspace=workspace, document_id=document_id, version_id=version_id, table_id=table_id).iterator(chunk_size=DOCUMENT_VERSION_SNAPSHOT_ROW_BATCH_SIZE)
+
+    @staticmethod
+    def get_live_snapshot_tables(*, workspace, document_id):
+        return DocumentTableSelector.get_tables(workspace=workspace, document_id=document_id, include_archived=True)
+
+    @classmethod
+    def iter_live_snapshot_rows(cls, *, workspace, document_id):
+        tables = cls.get_live_snapshot_tables(workspace=workspace, document_id=document_id).order_by()
+        return DocumentTableRow.objects.filter(table__in=tables).order_by('table_id', 'position', 'id').iterator(chunk_size=DOCUMENT_VERSION_SNAPSHOT_ROW_BATCH_SIZE)

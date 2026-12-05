@@ -1,4 +1,5 @@
-from decimal import Decimal, DecimalException, ROUND_HALF_EVEN, localcontext
+from copy import deepcopy
+from decimal import Context, Decimal, DecimalException, ROUND_HALF_EVEN, localcontext
 
 from django.core.exceptions import ValidationError
 
@@ -29,14 +30,17 @@ class TableFormulaEngine:
         TableFormulaOperation.MAX,
     }
 
-    QUANTIZER = Decimal(1).scaleb(-TABLE_DECIMAL_PLACES)
+    QUANTIZER = Decimal((0, (1,), -TABLE_DECIMAL_PLACES))
+    ARITHMETIC_PRECISION = 40
 
     def __init__(self, *, columns, formulas=None):
-        self.columns = {
-            column["id"]: column for column in columns
-        }
+        if not isinstance(columns, list) or any(not isinstance(column, dict) or not isinstance(column.get("id"), str) or "type" not in column for column in columns):
+            raise ValidationError("Invalid formula column definitions.")
+        self.columns = {column["id"]: deepcopy(column) for column in columns}
+        if len(self.columns) != len(columns):
+            raise ValidationError("Duplicate formula column identifiers.")
 
-        self.formulas = formulas if formulas is not None else {}
+        self.formulas = deepcopy(formulas) if formulas is not None else {}
 
         if not isinstance(self.formulas, dict):
             raise ValidationError("Formulas must be an object.")
@@ -48,9 +52,7 @@ class TableFormulaEngine:
         }
 
         if set(self.formulas) != self.calculated_columns:
-            raise ValidationError(
-                "Every calculated column must have exactly one formula.",
-            )
+            raise ValidationError("Every calculated column must have exactly one formula.")
 
         self.dependencies = {}
         self.order = []
@@ -63,6 +65,9 @@ class TableFormulaEngine:
     def number(cls, value):
         if type(value) not in (str, int, float):
             raise ValidationError("Invalid numeric operand.")
+
+        if type(value) is int and value.bit_length() > 220:
+            raise ValidationError("Numeric operand is too long.")
 
         if len(str(value)) > 64:
             raise ValidationError("Numeric operand is too long.")
@@ -93,14 +98,10 @@ class TableFormulaEngine:
             dependencies = set()
             count = [0]
 
-            self.validate_expression(
-                expression, dependencies, count,
-            )
+            self.validate_expression(expression, dependencies, count)
 
             if len(dependencies) > MAX_TABLE_FORMULA_DEPENDENCIES:
-                raise ValidationError(
-                    f"Formula '{column_id}' has too many dependencies.",
-                )
+                raise ValidationError(f"Formula '{column_id}' has too many dependencies.")
 
             self.dependencies[column_id] = dependencies
 
@@ -164,9 +165,7 @@ class TableFormulaEngine:
             raise ValidationError("Invalid rounding precision.")
 
         for operand in operands:
-            self.validate_expression(
-                operand, deps, count, depth + 1,
-            )
+            self.validate_expression(operand, deps, count, depth + 1)
 
     def build_evaluation_order(self):
         visiting = set()
@@ -199,7 +198,8 @@ class TableFormulaEngine:
         calculated = []
 
         for column_id in self.order:
-            if self.dependencies[column_id] & affected:
+            unit_dependencies = {self.columns[key].get("currency_column") for key in self.dependencies[column_id]}
+            if column_id in affected or (self.dependencies[column_id] | unit_dependencies) & affected:
                 affected.add(column_id)
                 calculated.append(column_id)
 
@@ -218,7 +218,7 @@ class TableFormulaEngine:
         currency = column.get("currency")
 
         if currency is not None:
-            if currency not in TABLE_SUPPORTED_CURRENCIES:
+            if not isinstance(currency, str) or currency not in TABLE_SUPPORTED_CURRENCIES:
                 raise ValidationError("Unsupported formula currency.")
 
             return currency
@@ -232,7 +232,7 @@ class TableFormulaEngine:
             currency = values.get(currency_column)
 
             if currency is None:
-                return f"dynamic:{currency_column}"
+                raise ValidationError("Row currency is required for a monetary calculation.")
 
             if not isinstance(currency, str) or currency not in TABLE_SUPPORTED_CURRENCIES:
                 raise ValidationError("Invalid row currency.")
@@ -281,9 +281,7 @@ class TableFormulaEngine:
 
             for unit in units[1:]:
                 if not self.units_compatible(first_unit, unit, static=static):
-                    raise ValidationError(
-                        "Formula operands have incompatible currencies or units.",
-                    )
+                    raise ValidationError("Formula operands have incompatible currencies or units.")
 
             return first_unit
 
@@ -293,9 +291,7 @@ class TableFormulaEngine:
             ]
 
             if len(currency_units) > 1:
-                raise ValidationError(
-                    "Multiplication of two monetary values is not supported.",
-                )
+                raise ValidationError("Multiplication of two monetary values is not supported.")
 
             return currency_units[0] if currency_units else None
 
@@ -314,9 +310,7 @@ class TableFormulaEngine:
 
         if operation == TableFormulaOperation.PERCENTAGE:
             if not self.units_compatible(units[0], units[1], static=static):
-                raise ValidationError(
-                    "Percentage requires compatible operand units.",
-                )
+                raise ValidationError("Percentage requires compatible operand units.")
 
             return None
 
@@ -329,28 +323,18 @@ class TableFormulaEngine:
         for column_id in self.order:
             expected_unit = self.get_column_unit(column_id)
 
-            actual_unit = self.infer_expression_unit(
-                self.formulas[column_id],
-            )
+            actual_unit = self.infer_expression_unit(self.formulas[column_id])
 
-            if not self.units_compatible(
-                expected_unit, actual_unit, static=True,
-            ):
-                raise ValidationError(
-                    f"Formula result unit does not match column '{column_id}'.",
-                )
+            if not self.units_compatible(expected_unit, actual_unit, static=True):
+                raise ValidationError(f"Formula result unit does not match column '{column_id}'.")
 
     def validate_row_formula_units(self, *, column_id, values):
         expected_unit = self.get_column_unit(column_id, values)
 
-        actual_unit = self.infer_expression_unit(
-            self.formulas[column_id], values,
-        )
+        actual_unit = self.infer_expression_unit(self.formulas[column_id], values)
 
         if not self.units_compatible(expected_unit, actual_unit):
-            raise ValidationError(
-                f"Formula '{column_id}' contains incompatible row currencies.",
-            )
+            raise ValidationError(f"Formula '{column_id}' contains incompatible row currencies.")
 
     def evaluate(self, node, values):
         if "column" in node:
@@ -409,10 +393,7 @@ class TableFormulaEngine:
         elif operation == TableFormulaOperation.ROUND:
             precision = node.get("precision", 0)
 
-            result = args[0].quantize(
-                Decimal(1).scaleb(-precision),
-                rounding=ROUND_HALF_EVEN,
-            )
+            result = args[0].quantize(Decimal(1).scaleb(-precision), rounding=ROUND_HALF_EVEN)
 
         else:
             raise ValidationError("Unsupported formula operation.")
@@ -427,10 +408,7 @@ class TableFormulaEngine:
 
         self.validate_number_range(value)
 
-        rounded = value.quantize(
-            self.QUANTIZER,
-            rounding=ROUND_HALF_EVEN,
-        )
+        rounded = value.quantize(self.QUANTIZER, rounding=ROUND_HALF_EVEN)
 
         if rounded == 0:
             rounded = abs(rounded)
@@ -446,20 +424,13 @@ class TableFormulaEngine:
         result = dict(values)
 
         try:
-            with localcontext() as context:
-                context.prec = 40
-                context.rounding = ROUND_HALF_EVEN
+            with localcontext(Context(prec=self.ARITHMETIC_PRECISION, rounding=ROUND_HALF_EVEN, Emin=-999999, Emax=999999)):
 
                 for column_id in self.order:
-                    value = self.evaluate(
-                        self.formulas[column_id], result,
-                    )
+                    value = self.evaluate(self.formulas[column_id], result)
 
                     if value is not None:
-                        self.validate_row_formula_units(
-                            column_id=column_id,
-                            values=result,
-                        )
+                        self.validate_row_formula_units(column_id=column_id, values=result)
 
                     result[column_id] = self.serialize_result(value)
 

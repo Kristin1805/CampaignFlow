@@ -44,6 +44,39 @@ from campaignflow.documents.models import Document, default_template_structure
 from campaignflow.documents.permissions import DocumentPermission
 from campaignflow.documents.selectors import DocumentSelector
 
+from contextlib import contextmanager
+from campaignflow.documents.changes import DocumentChangeBuilder, _MISSING
+from campaignflow.documents.enums import DocumentVersionOperationType as Operation
+from campaignflow.documents.snapshots import DocumentSnapshotService
+from campaignflow.documents.versioning import DocumentVersionService
+
+
+@contextmanager
+def document_history(*, document, user, operation):
+    with DocumentVersionService.mutation(workspace=document.campaign.workspace, document_id=document.id, user=user, operation=operation):
+        yield
+    document.refresh_from_db(fields=["latest_version"])
+
+
+@contextmanager
+def row_history(*, table, user, operation, row_ids):
+    document = table.document
+    before, after = {}, {}
+    def build_changes():
+        builder = DocumentChangeBuilder(document_id=document.id)
+        for row_id in sorted(before.keys() | after.keys()):
+            builder.add_row(table_id=table.id, section_id=table.section_id, row_id=row_id, previous=before.get(row_id, _MISSING), new=after.get(row_id, _MISSING))
+        return builder.build()
+    with DocumentVersionService.targeted_mutation(workspace=document.campaign.workspace, document_id=document.id, user=user, operation=operation, build_changes=build_changes) as locked:
+        before.update({str(row.id): DocumentSnapshotService.serialize_row(row) for row in table.rows.filter(id__in=row_ids).iterator(chunk_size=200)})
+        yield
+        after.update({str(row.id): DocumentSnapshotService.serialize_row(row) for row in table.rows.filter(id__in=row_ids).iterator(chunk_size=200)})
+        if before != after:
+            locked.revision += 1
+            locked.updated_by = user
+            locked.save(update_fields=["revision", "updated_by", "updated_at"])
+
+
 class TaskAttachmentService:
     MAX_FILE_SIZE = 20 * 1024 * 1024
     ALLOWED_TYPES = {
@@ -800,6 +833,9 @@ class DocumentService:
         cls.save_document(document=document)
         DocumentTableService.persist_generated(document=document, tables=prepared["generated"]["tables"])
 
+        DocumentVersionService.initialize(workspace=membership.workspace, document_id=document.id, user=user, operation=Operation.GENERATE_DOCUMENT)
+        document.refresh_from_db(fields=["latest_version"])
+
         return document, membership
 
     @classmethod
@@ -843,6 +879,9 @@ class DocumentService:
 
         cls.save_document(document=document)
 
+        DocumentVersionService.initialize(workspace=membership.workspace, document_id=document.id, user=user, operation=Operation.CREATE_DOCUMENT)
+        document.refresh_from_db(fields=["latest_version"])
+
         return document, membership
 
     @classmethod
@@ -854,28 +893,29 @@ class DocumentService:
 
         DocumentPermission.require_edit(membership=membership, document=document)
 
-        data = dict(data)
+        with document_history(document=document, user=user, operation=Operation.UPDATE_METADATA):
+            data = dict(data)
 
-        cls.validate_fields(data=data, allowed_fields=cls.EDITABLE_METADATA_FIELDS)
+            cls.validate_fields(data=data, allowed_fields=cls.EDITABLE_METADATA_FIELDS)
 
-        if "owner_id" in data:
-            DocumentPermission.require_management(membership=membership)
+            if "owner_id" in data:
+                DocumentPermission.require_management(membership=membership)
 
-            owner = cls.resolve_owner(membership=membership, owner_id=data.pop("owner_id"))
+                owner = cls.resolve_owner(membership=membership, owner_id=data.pop("owner_id"))
 
-            data["owner"] = owner
+                data["owner"] = owner
 
-        changed_fields = []
+            changed_fields = []
 
-        for field, value in data.items():
-            if getattr(document, field) != value:
-                setattr(document, field, value)
-                changed_fields.append(field)
+            for field, value in data.items():
+                if getattr(document, field) != value:
+                    setattr(document, field, value)
+                    changed_fields.append(field)
 
-        if changed_fields:
-            document.updated_by = user
+            if changed_fields:
+                document.updated_by = user
 
-            cls.save_document(document=document, update_fields=[ *changed_fields, "updated_by", "updated_at", ])
+                cls.save_document(document=document, update_fields=[ *changed_fields, "updated_by", "updated_at", ])
 
         return document, membership
 
@@ -911,6 +951,9 @@ class DocumentService:
         cls.save_document(document=document)
         DocumentTableService.copy_tables(source=original, document=document)
 
+        DocumentVersionService.initialize(workspace=membership.workspace, document_id=document.id, user=user, operation=Operation.DUPLICATE_DOCUMENT)
+        document.refresh_from_db(fields=["latest_version"])
+
         return document, membership
 
     @classmethod
@@ -922,33 +965,34 @@ class DocumentService:
 
         DocumentPermission.require_edit(membership=membership, document=document)
 
-        if status == document.status:
-            return document, membership
+        with document_history(document=document, user=user, operation=Operation.UPDATE_STATUS):
+            if status == document.status:
+                return document, membership
 
-        allowed = DOCUMENT_STATUS_TRANSITIONS.get(document.status, set())
+            allowed = DOCUMENT_STATUS_TRANSITIONS.get(document.status, set())
 
-        if status not in allowed:
-            raise ValidationError({ "status": f"Invalid transition from {document.status} to {status}.", })
+            if status not in allowed:
+                raise ValidationError({ "status": f"Invalid transition from {document.status} to {status}.", })
 
-        if status == DocumentStatus.COMPLETED:
-            result = DocumentCompletionValidator.validate(
-                structure=document.structure_snapshot,
-                content=document.content, tables=DocumentTableService.completion_data(document=document),
-            )
+            if status == DocumentStatus.COMPLETED:
+                result = DocumentCompletionValidator.validate(
+                    structure=document.structure_snapshot,
+                    content=document.content, tables=DocumentTableService.completion_data(document=document),
+                )
 
-            if not result["is_complete"]:
-                raise ValidationError({
-                    "code": "document_incomplete",
-                    "message": "Complete all required document fields first.",
-                    "missing_sections": result["missing_sections"],
-                    "missing_fields": result["missing_fields"],
-                    "errors": result["errors"],
-                })
+                if not result["is_complete"]:
+                    raise ValidationError({
+                        "code": "document_incomplete",
+                        "message": "Complete all required document fields first.",
+                        "missing_sections": result["missing_sections"],
+                        "missing_fields": result["missing_fields"],
+                        "errors": result["errors"],
+                    })
 
-        document.status = status
-        document.updated_by = user
+            document.status = status
+            document.updated_by = user
 
-        cls.save_document(document=document, update_fields=["status", "updated_by", "updated_at"])
+            cls.save_document(document=document, update_fields=["status", "updated_by", "updated_at"])
 
         return document, membership
     @classmethod
@@ -960,12 +1004,13 @@ class DocumentService:
 
         document = cls.get_document(membership=membership, document_id=document_id, include_archived=True, lock=True)
 
-        if not document.is_archived:
-            document.is_archived = True
-            document.archived_at = timezone.now()
-            document.updated_by = user
+        with document_history(document=document, user=user, operation=Operation.ARCHIVE_DOCUMENT):
+            if not document.is_archived:
+                document.is_archived = True
+                document.archived_at = timezone.now()
+                document.updated_by = user
 
-            cls.save_document(document=document, update_fields=[ "is_archived", "archived_at", "updated_by", "updated_at", ])
+                cls.save_document(document=document, update_fields=[ "is_archived", "archived_at", "updated_by", "updated_at", ])
 
         return document, membership
 
@@ -978,12 +1023,13 @@ class DocumentService:
 
         document = cls.get_document(membership=membership, document_id=document_id, include_archived=True, lock=True)
 
-        if document.is_archived:
-            document.is_archived = False
-            document.archived_at = None
-            document.updated_by = user
+        with document_history(document=document, user=user, operation=Operation.RESTORE_DOCUMENT):
+            if document.is_archived:
+                document.is_archived = False
+                document.archived_at = None
+                document.updated_by = user
 
-            cls.save_document(document=document, update_fields=[ "is_archived", "archived_at", "updated_by", "updated_at", ])
+                cls.save_document(document=document, update_fields=[ "is_archived", "archived_at", "updated_by", "updated_at", ])
 
         return document, membership
 
@@ -1060,6 +1106,7 @@ class DocumentEditingService:
             "content": document.content,
             "updated_at": document.updated_at,
             "revision": document.revision,
+            "latest_version": document.latest_version,
             "changed": changed,
             "actions": DocumentPermission.get_actions(membership=membership, document=document),
         }
@@ -1080,7 +1127,7 @@ class DocumentEditingService:
     @transaction.atomic
     def update_content(
         cls, *, workspace_id, document_id, user,
-        expected_updated_at, sections,
+        expected_updated_at, sections, operation=Operation.UPDATE_CONTENT,
     ):
         document, membership = cls.get_locked_document(
             workspace_id=workspace_id,
@@ -1089,11 +1136,12 @@ class DocumentEditingService:
             expected_updated_at=expected_updated_at,
         )
 
-        editor = DocumentEditor(document=document)
+        with document_history(document=document, user=user, operation=operation):
+            editor = DocumentEditor(document=document)
 
-        editor.update_sections(sections=sections)
+            editor.update_sections(sections=sections)
 
-        changed = cls.save_editor(document=document, editor=editor, user=user)
+            changed = cls.save_editor(document=document, editor=editor, user=user)
 
         return cls.build_response(document=document, membership=membership, changed=changed)
 
@@ -1108,6 +1156,7 @@ class DocumentEditingService:
             user=user,
             expected_updated_at=expected_updated_at,
             sections={section_id: value},
+            operation=Operation.UPDATE_SECTION,
         )
 
     @classmethod
@@ -1124,11 +1173,12 @@ class DocumentEditingService:
             structure_edit=True,
         )
 
-        editor = DocumentEditor(document=document)
+        with document_history(document=document, user=user, operation=Operation.CREATE_SECTION):
+            editor = DocumentEditor(document=document)
 
-        editor.add_section(definition=definition, position=position)
+            editor.add_section(definition=definition, position=position)
 
-        changed = cls.save_editor(document=document, editor=editor, user=user)
+            changed = cls.save_editor(document=document, editor=editor, user=user)
 
         return cls.build_response(document=document, membership=membership, changed=changed)
 
@@ -1146,11 +1196,12 @@ class DocumentEditingService:
             structure_edit=True,
         )
 
-        editor = DocumentEditor(document=document)
+        with document_history(document=document, user=user, operation=Operation.UPDATE_SECTION_DEFINITION):
+            editor = DocumentEditor(document=document)
 
-        editor.update_definition(section_id=section_id, definition=definition, confirm=confirm)
+            editor.update_definition(section_id=section_id, definition=definition, confirm=confirm)
 
-        changed = cls.save_editor(document=document, editor=editor, user=user)
+            changed = cls.save_editor(document=document, editor=editor, user=user)
 
         return cls.build_response(document=document, membership=membership, changed=changed)
 
@@ -1168,11 +1219,12 @@ class DocumentEditingService:
             structure_edit=True,
         )
 
-        editor = DocumentEditor(document=document)
+        with document_history(document=document, user=user, operation=Operation.DELETE_SECTION):
+            editor = DocumentEditor(document=document)
 
-        editor.remove_section(section_id=section_id, confirm=confirm)
+            editor.remove_section(section_id=section_id, confirm=confirm)
 
-        changed = cls.save_editor(document=document, editor=editor, user=user)
+            changed = cls.save_editor(document=document, editor=editor, user=user)
 
         return cls.build_response(document=document, membership=membership, changed=changed)
 
@@ -1190,11 +1242,12 @@ class DocumentEditingService:
             structure_edit=True,
         )
 
-        editor = DocumentEditor(document=document)
+        with document_history(document=document, user=user, operation=Operation.REORDER_SECTIONS):
+            editor = DocumentEditor(document=document)
 
-        editor.reorder_sections(section_ids=section_ids)
+            editor.reorder_sections(section_ids=section_ids)
 
-        changed = cls.save_editor(document=document, editor=editor, user=user)
+            changed = cls.save_editor(document=document, editor=editor, user=user)
 
         return cls.build_response(document=document, membership=membership, changed=changed)
 
@@ -1209,6 +1262,7 @@ class DocumentEditingService:
             user=user,
             expected_updated_at=expected_updated_at,
             sections=sections,
+            operation=Operation.AUTOSAVE,
         )
 
     @classmethod
@@ -1294,50 +1348,58 @@ class DocumentTableService:
     @transaction.atomic
     def create_rows(cls, *, workspace_id, document_id, table_id, user, expected_schema_revision, rows):
         table = cls.lock_table(workspace_id=workspace_id, document_id=document_id, table_id=table_id, user=user, expected_schema_revision=expected_schema_revision)
-        if not isinstance(rows, list) or not rows or any(not isinstance(values, dict) for values in rows) or len(rows) > MAX_TABLE_BULK_ROWS or sum(len(values) for values in rows) > MAX_TABLE_BULK_CELLS:
-            raise ValidationError("Invalid bulk row count.")
-        if table.rows.count() + len(rows) > MAX_DOCUMENT_TABLE_ROWS or DocumentTableRow.objects.filter(table__document_id=document_id).count() + len(rows) > MAX_DOCUMENT_TOTAL_ROWS:
-            raise ValidationError("Row limit exceeded.")
-        cls.validate_payload(rows)
-        last = table.rows.aggregate(last=Max("position"))["last"]
-        start = 0 if last is None else last + 1
-        objects = []
-        for index, values in enumerate(rows):
-            cls.validate_writable(table=table, values=values)
-            defaults = {column["id"]: deepcopy(column.get("default")) for column in table.columns}
-            defaults.update(values)
-            objects.append(DocumentTableRow(table=table, position=start + index, values=cls.prepare_values(table=table, values=defaults)))
-        cls.validate_references(table=table, rows=[row.values for row in objects])
-        return DocumentTableRow.objects.bulk_create(objects, batch_size=200)
+        history_ids = []
+        with row_history(table=table, user=user, operation=Operation.BULK_CREATE_ROWS, row_ids=history_ids):
+            if not isinstance(rows, list) or not rows or any(not isinstance(values, dict) for values in rows) or len(rows) > MAX_TABLE_BULK_ROWS or sum(len(values) for values in rows) > MAX_TABLE_BULK_CELLS:
+                raise ValidationError("Invalid bulk row count.")
+            if table.rows.count() + len(rows) > MAX_DOCUMENT_TABLE_ROWS or DocumentTableRow.objects.filter(table__document_id=document_id).count() + len(rows) > MAX_DOCUMENT_TOTAL_ROWS:
+                raise ValidationError("Row limit exceeded.")
+            cls.validate_payload(rows)
+            last = table.rows.aggregate(last=Max("position"))["last"]
+            start = 0 if last is None else last + 1
+            objects = []
+            for index, values in enumerate(rows):
+                cls.validate_writable(table=table, values=values)
+                defaults = {column["id"]: deepcopy(column.get("default")) for column in table.columns}
+                defaults.update(values)
+                objects.append(DocumentTableRow(table=table, position=start + index, values=cls.prepare_values(table=table, values=defaults)))
+            cls.validate_references(table=table, rows=[row.values for row in objects])
+            result = DocumentTableRow.objects.bulk_create(objects, batch_size=200)
+            history_ids.extend(row.id for row in result)
+            return result
 
     @classmethod
     @transaction.atomic
     def update_row(cls, *, workspace_id, document_id, table_id, row_id, user, expected_schema_revision, expected_revision, values):
         table = cls.lock_table(workspace_id=workspace_id, document_id=document_id, table_id=table_id, user=user, expected_schema_revision=expected_schema_revision)
-        row = table.rows.select_for_update().filter(id=row_id).first()
-        if row is None:
-            raise NotFound("Document table row not found.")
-        if row.revision != expected_revision:
-            raise DocumentTableConflict(table=table, row=row)
-        cls.validate_writable(table=table, values=values)
-        updated = cls.prepare_values(table=table, values={**row.values, **values})
-        cls.validate_references(table=table, rows=[updated])
-        if updated != row.values:
-            row.values = updated
-            row.revision += 1
-            row.save(update_fields=["values", "revision", "updated_at"])
-        return row
+        history_ids = [row_id]
+        with row_history(table=table, user=user, operation=Operation.UPDATE_ROW, row_ids=history_ids):
+            row = table.rows.select_for_update().filter(id=row_id).first()
+            if row is None:
+                raise NotFound("Document table row not found.")
+            if row.revision != expected_revision:
+                raise DocumentTableConflict(table=table, row=row)
+            cls.validate_writable(table=table, values=values)
+            updated = cls.prepare_values(table=table, values={**row.values, **values})
+            cls.validate_references(table=table, rows=[updated])
+            if updated != row.values:
+                row.values = updated
+                row.revision += 1
+                row.save(update_fields=["values", "revision", "updated_at"])
+            return row
 
     @classmethod
     @transaction.atomic
     def delete_row(cls, *, workspace_id, document_id, table_id, row_id, user, expected_schema_revision, expected_revision):
         table = cls.lock_table(workspace_id=workspace_id, document_id=document_id, table_id=table_id, user=user, expected_schema_revision=expected_schema_revision)
-        row = table.rows.select_for_update().filter(id=row_id).first()
-        if row is None:
-            raise NotFound("Document table row not found.")
-        if row.revision != expected_revision:
-            raise DocumentTableConflict(table=table, row=row)
-        row.delete()
+        history_ids = [row_id]
+        with row_history(table=table, user=user, operation=Operation.DELETE_ROW, row_ids=history_ids):
+            row = table.rows.select_for_update().filter(id=row_id).first()
+            if row is None:
+                raise NotFound("Document table row not found.")
+            if row.revision != expected_revision:
+                raise DocumentTableConflict(table=table, row=row)
+            row.delete()
 
     @classmethod
     def validate_references(cls, *, table, rows):
@@ -1374,51 +1436,55 @@ class DocumentTableService:
 
     @classmethod
     @transaction.atomic
-    def bulk_update_rows(cls, *, workspace_id, document_id, table_id, user, expected_schema_revision, rows):
+    def bulk_update_rows(cls, *, workspace_id, document_id, table_id, user, expected_schema_revision, rows, operation=Operation.BULK_UPDATE_ROWS):
         table = cls.lock_table(workspace_id=workspace_id, document_id=document_id, table_id=table_id, user=user, expected_schema_revision=expected_schema_revision)
-        if not rows or len(rows) > MAX_TABLE_BULK_ROWS or sum(len(item['values']) for item in rows) > MAX_TABLE_BULK_CELLS:
-            raise ValidationError('Invalid bulk mutation size.')
-        cls.validate_payload(rows)
-        ids = [str(item['row_id']) for item in rows]
-        if len(ids) != len(set(ids)):
-            raise ValidationError('Duplicate row identifiers.')
-        locked = {str(row.id): row for row in DocumentTableSelector.get_rows_by_ids(table=table, row_ids=ids, lock=True)}
-        if len(locked) != len(ids):
-            raise NotFound('Document table row not found.')
-        changed = []
-        result = []
-        for item in rows:
-            row = locked[str(item['row_id'])]
-            if row.revision != item['expected_revision']:
-                raise DocumentTableConflict(table=table, row=row)
-            cls.validate_writable(table=table, values=item['values'])
-            values = cls.prepare_values(table=table, values={**row.values, **item['values']})
-            if values != row.values:
-                row.values = values
-                row.revision += 1
-                row.updated_at = timezone.now()
-                changed.append(row)
-            result.append(row)
-        cls.validate_references(table=table, rows=[row.values for row in result])
-        DocumentTableRow.objects.bulk_update(changed, ['values', 'revision', 'updated_at'], batch_size=200)
-        return result
+        history_ids = [item["row_id"] for item in rows]
+        with row_history(table=table, user=user, operation=operation, row_ids=history_ids):
+            if not rows or len(rows) > MAX_TABLE_BULK_ROWS or sum(len(item['values']) for item in rows) > MAX_TABLE_BULK_CELLS:
+                raise ValidationError('Invalid bulk mutation size.')
+            cls.validate_payload(rows)
+            ids = [str(item['row_id']) for item in rows]
+            if len(ids) != len(set(ids)):
+                raise ValidationError('Duplicate row identifiers.')
+            locked = {str(row.id): row for row in DocumentTableSelector.get_rows_by_ids(table=table, row_ids=ids, lock=True)}
+            if len(locked) != len(ids):
+                raise NotFound('Document table row not found.')
+            changed = []
+            result = []
+            for item in rows:
+                row = locked[str(item['row_id'])]
+                if row.revision != item['expected_revision']:
+                    raise DocumentTableConflict(table=table, row=row)
+                cls.validate_writable(table=table, values=item['values'])
+                values = cls.prepare_values(table=table, values={**row.values, **item['values']})
+                if values != row.values:
+                    row.values = values
+                    row.revision += 1
+                    row.updated_at = timezone.now()
+                    changed.append(row)
+                result.append(row)
+            cls.validate_references(table=table, rows=[row.values for row in result])
+            DocumentTableRow.objects.bulk_update(changed, ['values', 'revision', 'updated_at'], batch_size=200)
+            return result
 
     @classmethod
     @transaction.atomic
     def bulk_delete_rows(cls, *, workspace_id, document_id, table_id, user, expected_schema_revision, rows):
         table = cls.lock_table(workspace_id=workspace_id, document_id=document_id, table_id=table_id, user=user, expected_schema_revision=expected_schema_revision)
-        ids = [str(item['row_id']) for item in rows]
-        if not ids or len(ids) > MAX_TABLE_BULK_ROWS or len(ids) != len(set(ids)):
-            raise ValidationError('Invalid row identifiers.')
-        locked = {str(row.id): row for row in DocumentTableSelector.get_rows_by_ids(table=table, row_ids=ids, lock=True)}
-        if len(locked) != len(ids):
-            raise NotFound('Document table row not found.')
-        for item in rows:
-            row = locked[str(item['row_id'])]
-            if row.revision != item['expected_revision']:
-                raise DocumentTableConflict(table=table, row=row)
-        table.rows.filter(id__in=ids).delete()
-        return len(ids)
+        history_ids = [item["row_id"] for item in rows]
+        with row_history(table=table, user=user, operation=Operation.BULK_DELETE_ROWS, row_ids=history_ids):
+            ids = [str(item['row_id']) for item in rows]
+            if not ids or len(ids) > MAX_TABLE_BULK_ROWS or len(ids) != len(set(ids)):
+                raise ValidationError('Invalid row identifiers.')
+            locked = {str(row.id): row for row in DocumentTableSelector.get_rows_by_ids(table=table, row_ids=ids, lock=True)}
+            if len(locked) != len(ids):
+                raise NotFound('Document table row not found.')
+            for item in rows:
+                row = locked[str(item['row_id'])]
+                if row.revision != item['expected_revision']:
+                    raise DocumentTableConflict(table=table, row=row)
+            table.rows.filter(id__in=ids).delete()
+            return len(ids)
 
 
     @staticmethod
@@ -1441,119 +1507,134 @@ class DocumentTableService:
     @transaction.atomic
     def create_table(cls, *, workspace_id, document_id, user, expected_updated_at, definition, position=None):
         document, membership = DocumentEditingService.get_locked_document(workspace_id=workspace_id, document_id=document_id, user=user, expected_updated_at=expected_updated_at, structure_edit=True)
-        definition = deepcopy(definition)
-        if definition.get("type") != "table":
-            raise ValidationError("Expected a table section.")
-        sections = document.structure_snapshot["sections"]
-        if len(sections) >= MAX_TEMPLATE_SECTIONS or any(item["id"] == definition.get("id") for item in sections):
-            raise ValidationError("Duplicate section or section limit exceeded.")
-        position = len(sections) if position is None else position
-        if type(position) is not int or not 0 <= position <= len(sections):
-            raise ValidationError("Invalid section position.")
-        sections.insert(position, definition)
-        validate_structure(document.structure_snapshot)
-        document.content["sections"][definition["id"]] = None
-        document.updated_by = user
-        DocumentService.save_document(document=document, update_fields=["structure_snapshot", "content", "updated_by", "updated_at"])
-        return DocumentTable.objects.create(document=document, section_id=definition["id"], columns=definition["columns"], settings={})
+        with document_history(document=document, user=user, operation=Operation.CREATE_TABLE):
+            definition = deepcopy(definition)
+            if definition.get("type") != "table":
+                raise ValidationError("Expected a table section.")
+            sections = document.structure_snapshot["sections"]
+            if len(sections) >= MAX_TEMPLATE_SECTIONS or any(item["id"] == definition.get("id") for item in sections):
+                raise ValidationError("Duplicate section or section limit exceeded.")
+            position = len(sections) if position is None else position
+            if type(position) is not int or not 0 <= position <= len(sections):
+                raise ValidationError("Invalid section position.")
+            sections.insert(position, definition)
+            validate_structure(document.structure_snapshot)
+            document.content["sections"][definition["id"]] = None
+            document.updated_by = user
+            DocumentService.save_document(document=document, update_fields=["structure_snapshot", "content", "updated_by", "updated_at"])
+            return DocumentTable.objects.create(document=document, section_id=definition["id"], columns=definition["columns"], settings={})
 
     @classmethod
     @transaction.atomic
     def delete_table(cls, *, workspace_id, document_id, table_id, user, expected_schema_revision, confirm=False):
         table = cls.lock_table(workspace_id=workspace_id, document_id=document_id, table_id=table_id, user=user, expected_schema_revision=expected_schema_revision)
-        if confirm is not True:
-            raise ValidationError("Table deletion requires confirmation.")
         document = table.document
-        document.structure_snapshot["sections"] = [item for item in document.structure_snapshot["sections"] if item["id"] != table.section_id]
-        document.content["sections"].pop(table.section_id)
-        document.updated_by = user
-        DocumentService.save_document(document=document, update_fields=["structure_snapshot", "content", "updated_by", "updated_at"])
-        table.delete()
+        membership = DocumentService.get_membership(workspace_id=workspace_id, user=user)
+        DocumentPermission.require_structure_edit(membership=membership, document=document)
+        with document_history(document=document, user=user, operation=Operation.DELETE_TABLE):
+            if confirm is not True:
+                raise ValidationError("Table deletion requires confirmation.")
+            document = table.document
+            document.structure_snapshot["sections"] = [item for item in document.structure_snapshot["sections"] if item["id"] != table.section_id]
+            document.content["sections"].pop(table.section_id)
+            document.updated_by = user
+            DocumentService.save_document(document=document, update_fields=["structure_snapshot", "content", "updated_by", "updated_at"])
+            table.delete()
 
     @classmethod
     @transaction.atomic
     def update_columns(cls, *, workspace_id, document_id, table_id, user, expected_schema_revision, columns, confirm=False):
         table = cls.lock_table(workspace_id=workspace_id, document_id=document_id, table_id=table_id, user=user, expected_schema_revision=expected_schema_revision)
-        columns = deepcopy(columns)
-        try:
-            DocumentTableValidator.validate_columns(columns)
-        except DjangoValidationError as exc:
-            raise ValidationError(exc.messages) from exc
-        old = {column["id"]: column for column in table.columns}
-        new = {column["id"]: column for column in columns}
-        for key, column in old.items():
-            if column.get("editable", True) is False and column["type"] != "calculated" and new.get(key) != column:
-                raise PermissionDenied("Read-only columns cannot be modified.")
-        destructive = set(old) - set(new) or any(old[key]["type"] != new[key]["type"] for key in old.keys() & new.keys())
-        if destructive and confirm is not True:
-            raise ValidationError("Destructive schema changes require confirmation.")
-        if columns == table.columns:
-            return table
-        table.columns = columns
-        table.settings = {key: value for key, value in table.settings.items() if key != "formulas"}
-        batch = []
-        for row in table.rows.select_for_update().order_by("id").iterator(chunk_size=200):
-            values = {key: deepcopy(row.values.get(key, column.get("default"))) if key in old and old[key]["type"] == column["type"] else deepcopy(column.get("default")) for key, column in new.items()}
-            values = cls.prepare_values(table=table, values=values)
-            if values != row.values:
-                row.values = values
-                row.revision += 1
-                row.updated_at = timezone.now()
-                batch.append(row)
-            if len(batch) >= 200:
+        document = table.document
+        membership = DocumentService.get_membership(workspace_id=workspace_id, user=user)
+        DocumentPermission.require_structure_edit(membership=membership, document=document)
+        with document_history(document=document, user=user, operation=Operation.UPDATE_COLUMNS):
+            columns = deepcopy(columns)
+            try:
+                DocumentTableValidator.validate_columns(columns)
+            except DjangoValidationError as exc:
+                raise ValidationError(exc.messages) from exc
+            old = {column["id"]: column for column in table.columns}
+            new = {column["id"]: column for column in columns}
+            for key, column in old.items():
+                if column.get("editable", True) is False and column["type"] != "calculated" and new.get(key) != column:
+                    raise PermissionDenied("Read-only columns cannot be modified.")
+            destructive = set(old) - set(new) or any(old[key]["type"] != new[key]["type"] for key in old.keys() & new.keys())
+            if destructive and confirm is not True:
+                raise ValidationError("Destructive schema changes require confirmation.")
+            if columns == table.columns:
+                return table
+            table.columns = columns
+            table.settings = {key: value for key, value in table.settings.items() if key != "formulas"}
+            batch = []
+            for row in table.rows.select_for_update().order_by("id").iterator(chunk_size=200):
+                values = {key: deepcopy(row.values.get(key, column.get("default"))) if key in old and old[key]["type"] == column["type"] else deepcopy(column.get("default")) for key, column in new.items()}
+                values = cls.prepare_values(table=table, values=values)
+                if values != row.values:
+                    row.values = values
+                    row.revision += 1
+                    row.updated_at = timezone.now()
+                    batch.append(row)
+                if len(batch) >= 200:
+                    cls.validate_references(table=table, rows=[item.values for item in batch])
+                    DocumentTableRow.objects.bulk_update(batch, ["values", "revision", "updated_at"])
+                    batch.clear()
+            if batch:
                 cls.validate_references(table=table, rows=[item.values for item in batch])
                 DocumentTableRow.objects.bulk_update(batch, ["values", "revision", "updated_at"])
-                batch.clear()
-        if batch:
-            cls.validate_references(table=table, rows=[item.values for item in batch])
-            DocumentTableRow.objects.bulk_update(batch, ["values", "revision", "updated_at"])
-        document = table.document
-        for section in document.structure_snapshot["sections"]:
-            if section["id"] == table.section_id:
-                section["columns"] = deepcopy(columns)
-                break
-        document.updated_by = user
-        DocumentService.save_document(document=document, update_fields=["structure_snapshot", "updated_by", "updated_at"])
-        table.schema_revision += 1
-        table.save(update_fields=["columns", "settings", "schema_revision", "updated_at"])
-        DocumentTablePreference.objects.filter(table=table).delete()
-        return table
+            document = table.document
+            for section in document.structure_snapshot["sections"]:
+                if section["id"] == table.section_id:
+                    section["columns"] = deepcopy(columns)
+                    break
+            document.updated_by = user
+            DocumentService.save_document(document=document, update_fields=["structure_snapshot", "updated_by", "updated_at"])
+            table.schema_revision += 1
+            table.save(update_fields=["columns", "settings", "schema_revision", "updated_at"])
+            DocumentTablePreference.objects.filter(table=table).delete()
+            return table
 
     @classmethod
     @transaction.atomic
     def duplicate_row(cls, *, workspace_id, document_id, table_id, row_id, user, expected_schema_revision, expected_revision):
         table = cls.lock_table(workspace_id=workspace_id, document_id=document_id, table_id=table_id, user=user, expected_schema_revision=expected_schema_revision)
-        row = table.rows.filter(id=row_id).first()
-        if row is None:
-            raise NotFound("Document table row not found.")
-        if row.revision != expected_revision:
-            raise DocumentTableConflict(table=table, row=row)
-        if table.rows.count() >= MAX_DOCUMENT_TABLE_ROWS or DocumentTableRow.objects.filter(table__document_id=document_id).count() >= MAX_DOCUMENT_TOTAL_ROWS:
-            raise ValidationError("Row limit exceeded.")
-        values = cls.prepare_values(table=table, values=deepcopy(row.values))
-        cls.validate_references(table=table, rows=[values])
-        return DocumentTableRow.objects.create(table=table, position=table.rows.aggregate(last=Max("position"))["last"] + 1, values=values)
+        history_ids = []
+        with row_history(table=table, user=user, operation=Operation.DUPLICATE_ROW, row_ids=history_ids):
+            row = table.rows.filter(id=row_id).first()
+            if row is None:
+                raise NotFound("Document table row not found.")
+            if row.revision != expected_revision:
+                raise DocumentTableConflict(table=table, row=row)
+            if table.rows.count() >= MAX_DOCUMENT_TABLE_ROWS or DocumentTableRow.objects.filter(table__document_id=document_id).count() >= MAX_DOCUMENT_TOTAL_ROWS:
+                raise ValidationError("Row limit exceeded.")
+            values = cls.prepare_values(table=table, values=deepcopy(row.values))
+            cls.validate_references(table=table, rows=[values])
+            result = DocumentTableRow.objects.create(table=table, position=table.rows.aggregate(last=Max("position"))["last"] + 1, values=values)
+            history_ids.append(result.id)
+            return result
 
     @classmethod
     @transaction.atomic
     def reorder_rows(cls, *, workspace_id, document_id, table_id, user, expected_schema_revision, rows):
         table = cls.lock_table(workspace_id=workspace_id, document_id=document_id, table_id=table_id, user=user, expected_schema_revision=expected_schema_revision)
-        locked = {str(row.id): row for row in table.rows.select_for_update().order_by("id")}
-        ids = [str(item["row_id"]) for item in rows]
-        if len(ids) != len(locked) or set(ids) != set(locked):
-            raise ValidationError("Supply every row exactly once.")
-        changed = []
-        for position, item in enumerate(rows):
-            row = locked[str(item["row_id"])]
-            if row.revision != item["expected_revision"]:
-                raise DocumentTableConflict(table=table, row=row)
-            if row.position != position:
-                row.position = position
-                row.revision += 1
-                row.updated_at = timezone.now()
-                changed.append(row)
-        DocumentTableRow.objects.bulk_update(changed, ["position", "revision", "updated_at"], batch_size=200)
-        return [locked[key] for key in ids]
+        history_ids = [item["row_id"] for item in rows]
+        with row_history(table=table, user=user, operation=Operation.REORDER_ROWS, row_ids=history_ids):
+            locked = {str(row.id): row for row in table.rows.select_for_update().order_by("id")}
+            ids = [str(item["row_id"]) for item in rows]
+            if len(ids) != len(locked) or set(ids) != set(locked):
+                raise ValidationError("Supply every row exactly once.")
+            changed = []
+            for position, item in enumerate(rows):
+                row = locked[str(item["row_id"])]
+                if row.revision != item["expected_revision"]:
+                    raise DocumentTableConflict(table=table, row=row)
+                if row.position != position:
+                    row.position = position
+                    row.revision += 1
+                    row.updated_at = timezone.now()
+                    changed.append(row)
+            DocumentTableRow.objects.bulk_update(changed, ["position", "revision", "updated_at"], batch_size=200)
+            return [locked[key] for key in ids]
 
     @classmethod
     def get_preferences(cls, *, workspace_id, document_id, table_id, user):
