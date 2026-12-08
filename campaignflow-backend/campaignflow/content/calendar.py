@@ -153,11 +153,13 @@ class CalendarCalculator:
         campaign_names = {}
         assignee_names = {}
 
+        total_publications = 0
         overdue_count = 0
         unassigned_count = 0
         tz = ZoneInfo(period["timezone"])
 
         for item in content_items:
+            total_publications += 1
             status_counts[item.status] += 1
 
             platform_counts[item.platform_id] += 1
@@ -180,7 +182,7 @@ class CalendarCalculator:
                 overdue_count += 1
 
         return {
-            "total_publications": len(content_items),
+            "total_publications": total_publications,
             "ideas": status_counts[ContentStatus.IDEA],
             "draft": status_counts[ContentStatus.DRAFT],
             "in_progress": status_counts[ContentStatus.IN_PROGRESS],
@@ -222,7 +224,14 @@ class CalendarConflictDetector:
     def create_conflict(*, conflict_type, message, content_items,
                         publication_at=None, reference_id=None):
 
-        content_ids = sorted({item.id for item in content_items}, key=str)
+        return CalendarConflictDetector._create_conflict_from_ids(
+            conflict_type=conflict_type, message=message, content_ids=(item.id for item in content_items),
+            publication_at=publication_at, reference_id=reference_id,
+        )
+
+    @staticmethod
+    def _create_conflict_from_ids(*, conflict_type, message, content_ids, publication_at=None, reference_id=None):
+        content_ids = sorted(set(content_ids), key=str)
 
         return {
             "type": conflict_type,
@@ -238,12 +247,12 @@ class CalendarConflictDetector:
         if content_item.publication_at is None:
             return False
 
-        campaign = content_item.campaign
+        return cls._is_outside_campaign_period(content_item=content_item, tz=ZoneInfo(timezone_name))
 
-        local_date = CalendarCalculator.get_local_date(
-            publication_at=content_item.publication_at,
-            timezone_name=timezone_name,
-        )
+    @staticmethod
+    def _is_outside_campaign_period(*, content_item, tz):
+        campaign = content_item.campaign
+        local_date = content_item.publication_at.astimezone(tz).date()
 
         return (
             (campaign.starts_on is not None and local_date < campaign.starts_on)
@@ -255,21 +264,22 @@ class CalendarConflictDetector:
         platform_groups = defaultdict(list)
         assignee_groups = defaultdict(list)
         conflicts = []
+        tz = ZoneInfo(timezone_name)
 
         for item in content_items:
             if item.publication_at is None or item.status in CALENDAR_TERMINAL_STATUSES:
                 continue
 
-            platform_groups[(item.platform_id, item.publication_at)].append(item)
+            platform_groups[(item.platform_id, item.publication_at)].append(item.id)
 
             if item.assignee_id is not None:
-                assignee_groups[(item.assignee_id, item.publication_at)].append(item)
+                assignee_groups[(item.assignee_id, item.publication_at)].append(item.id)
 
-            if cls.is_outside_campaign_period(content_item=item, timezone_name=timezone_name):
-                conflicts.append(cls.create_conflict(
+            if cls._is_outside_campaign_period(content_item=item, tz=tz):
+                conflicts.append(cls._create_conflict_from_ids(
                     conflict_type=CalendarConflictType.OUTSIDE_CAMPAIGN_PERIOD,
                     message="Publication is scheduled outside the campaign period.",
-                    content_items=[item],
+                    content_ids=[item.id],
                     publication_at=item.publication_at,
                     reference_id=item.campaign_id,
                 ))
@@ -278,10 +288,10 @@ class CalendarConflictDetector:
             if len(items) < 2:
                 continue
 
-            conflicts.append(cls.create_conflict(
+            conflicts.append(cls._create_conflict_from_ids(
                 conflict_type=CalendarConflictType.PLATFORM_OVERLAP,
                 message="Multiple publications are scheduled on the same platform at the same time.",
-                content_items=items,
+                content_ids=items,
                 publication_at=publication_at,
                 reference_id=platform_id,
             ))
@@ -290,10 +300,10 @@ class CalendarConflictDetector:
             if len(items) < 2:
                 continue
 
-            conflicts.append(cls.create_conflict(
+            conflicts.append(cls._create_conflict_from_ids(
                 conflict_type=CalendarConflictType.ASSIGNEE_OVERLAP,
                 message="Multiple publications are assigned to the same member at the same time.",
-                content_items=items,
+                content_ids=items,
                 publication_at=publication_at,
                 reference_id=assignee_id,
             ))

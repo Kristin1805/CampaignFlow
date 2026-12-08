@@ -7,12 +7,13 @@ from django.utils import timezone
 from rest_framework.exceptions import NotFound, ValidationError
 
 from campaignflow.campaigns.models import Campaign
+from campaignflow.campaigns.selectors import CampaignSelector
 from campaignflow.organization.models import WorkspaceMember
 from campaignflow.tasks.enums import TaskStatus
 from campaignflow.tasks.models import (
     Task, TaskDependency, TaskStatusHistory, TaskComment, TaskActivity, TaskActivityType,
 )
-from campaignflow.tasks.selectors import TaskDependencySelector, TaskStatusSelector, TaskCommentSelector
+from campaignflow.tasks.selectors import TaskSelector, TaskDependencySelector, TaskStatusSelector, TaskCommentSelector
 from campaignflow.tasks.permissions import TaskCommentPermission
 
 
@@ -25,12 +26,28 @@ class TaskActivityService:
 class CampaignRevisionService:
     @staticmethod
     def lock_campaign(*, workspace, campaign_id):
-        campaign = Campaign.objects.select_for_update().filter(
-            id=campaign_id, workspace=workspace, is_archived=False,
-        ).first()
+        campaign = CampaignSelector.get_for_update(workspace=workspace, campaign_id=campaign_id)
         if campaign is None:
             raise NotFound("Campaign not found.")
         return campaign
+
+    @classmethod
+    def lock_for_task(cls, *, workspace, task_id):
+        campaign_id = TaskSelector.get_campaign_id(workspace=workspace, task_id=task_id)
+        if campaign_id is None:
+            raise NotFound("Task not found.")
+
+        return cls.lock_campaign(workspace=workspace, campaign_id=campaign_id)
+
+    @classmethod
+    def lock_task(cls, *, workspace, task_id):
+        campaign = cls.lock_for_task(workspace=workspace, task_id=task_id)
+        task = TaskSelector.get_for_update(workspace=workspace, task_id=task_id, campaign_id=campaign.id)
+        if task is None:
+            raise NotFound("Task not found.")
+
+        task.campaign = campaign
+        return campaign, task
 
     @staticmethod
     def increment(*, campaign):
@@ -39,6 +56,23 @@ class CampaignRevisionService:
 
 
 class TaskService:
+    PROTECTED_FIELDS = frozenset({"status", "planned_start", "planned_end", "latest_start_at", "is_critical", "slack_hours", "campaign", "campaign_id", "id", "created_at", "updated_at"})
+    ALLOWED_FIELDS = frozenset({"title", "description", "priority", "estimated_hours", "actual_hours", "due_at", "assignee_id", "required_skill_id"})
+    UPDATE_FIELD_MAPPING = {"assignee_id": "assignee", "required_skill_id": "required_skill"}
+
+    @classmethod
+    def validate_fields(cls, *, data, creating=False):
+        if not isinstance(data, dict):
+            raise ValidationError({"data": "Expected an object."})
+        if any(not isinstance(field, str) for field in data):
+            raise ValidationError({"fields": "Field names must be strings."})
+        if cls.PROTECTED_FIELDS.intersection(data):
+            message = "Status and optimizer plan fields cannot be set here." if creating else "Status and protected task fields cannot be updated here."
+            raise ValidationError({"fields": message})
+        unknown = set(data) - cls.ALLOWED_FIELDS
+        if unknown:
+            raise ValidationError({"fields": f"Unsupported fields: {', '.join(sorted(unknown))}"})
+
     @staticmethod
     def validate_assignee(*, workspace, assignee_id):
         if assignee_id is None:
@@ -67,7 +101,7 @@ class TaskService:
         try:
             task.full_clean()
         except DjangoValidationError as exc:
-            raise ValidationError(exc.message_dict if hasattr(exc, "message_dict") else exc.messages)
+            raise ValidationError(exc.message_dict if hasattr(exc, "message_dict") else exc.messages) from exc
 
     @classmethod
     @transaction.atomic
@@ -77,21 +111,8 @@ class TaskService:
 
         campaign = CampaignRevisionService.lock_campaign(workspace=workspace, campaign_id=campaign.id)
 
+        cls.validate_fields(data=data, creating=True)
         data = data.copy()
-        protected = {
-            "status", "planned_start", "planned_end", "latest_start_at", "is_critical", "slack_hours",
-            "campaign", "campaign_id", "id", "created_at", "updated_at",
-        }
-        if protected.intersection(data):
-            raise ValidationError({"fields": "Status and optimizer plan fields cannot be set here."})
-
-        allowed = {
-            "title", "description", "priority", "estimated_hours", "actual_hours",
-            "due_at", "assignee_id", "required_skill_id",
-        }
-        unknown = set(data) - allowed
-        if unknown:
-            raise ValidationError({"fields": f"Unsupported fields: {', '.join(sorted(unknown))}"})
 
         assignee_id = data.pop("assignee_id", None)
         assignee = cls.validate_assignee(workspace=workspace, assignee_id=assignee_id)
@@ -103,16 +124,10 @@ class TaskService:
         cls.validate_task(task)
         task.save()
 
-        TaskActivityService.record(
-            task=task, actor=actor, action=TaskActivityType.CREATED,
-            metadata={"title": task.title},
-        )
+        TaskActivityService.record(task=task, actor=actor, action=TaskActivityType.CREATED, metadata={"title": task.title})
 
         if assignee is not None:
-            TaskActivityService.record(
-                task=task, actor=actor, action=TaskActivityType.ASSIGNED,
-                metadata={"previous_assignee_id": None, "assignee_id": str(assignee.id)},
-            )
+            TaskActivityService.record(task=task, actor=actor, action=TaskActivityType.ASSIGNED, metadata={"previous_assignee_id": None, "assignee_id": str(assignee.id)})
 
         CampaignRevisionService.increment(campaign=campaign)
         return task
@@ -120,32 +135,10 @@ class TaskService:
     @classmethod
     @transaction.atomic
     def update_task(cls, *, workspace, task_id, data, actor):
-        campaign_id = Task.objects.filter(id=task_id, campaign__workspace=workspace, campaign__is_archived=False,).values_list("campaign_id", flat=True).first()
-        if campaign_id is None:
-            raise NotFound("Task not found.")
+        campaign, task = CampaignRevisionService.lock_task(workspace=workspace, task_id=task_id)
 
-        campaign = CampaignRevisionService.lock_campaign(workspace=workspace, campaign_id=campaign_id)
-        task = Task.objects.select_for_update(of=("self",)).filter(
-            id=task_id, campaign__workspace=workspace, campaign__is_archived=False
-        ).first()
-        if task is None:
-            raise NotFound("Task not found.")
-
+        cls.validate_fields(data=data)
         data = data.copy()
-        protected = {
-            "status", "planned_start", "planned_end", "latest_start_at", "is_critical", "slack_hours",
-            "campaign", "campaign_id", "id", "created_at", "updated_at",
-        }
-        if protected.intersection(data):
-            raise ValidationError({"fields": "Status and protected task fields cannot be updated here."})
-
-        allowed = {
-            "title", "description", "priority", "estimated_hours", "actual_hours",
-            "due_at", "assignee_id", "required_skill_id",
-        }
-        unknown = set(data) - allowed
-        if unknown:
-            raise ValidationError({"fields": f"Unsupported fields: {', '.join(sorted(unknown))}"})
 
         changes = {}
         old_assignee_id = task.assignee_id
@@ -181,12 +174,10 @@ class TaskService:
             return task
 
         cls.validate_task(task)
-        task.save()
+        update_fields = {cls.UPDATE_FIELD_MAPPING.get(field, field) for field in changes}
+        task.save(update_fields=sorted(update_fields | {"updated_at"}))
 
-        TaskActivityService.record(
-            task=task, actor=actor, action=TaskActivityType.UPDATED,
-            metadata={"changes": changes},
-        )
+        TaskActivityService.record(task=task, actor=actor, action=TaskActivityType.UPDATED, metadata={"changes": changes})
 
         if "assignee_id" in changes:
             TaskActivityService.record(
@@ -203,18 +194,7 @@ class TaskService:
     @staticmethod
     @transaction.atomic
     def delete_task(*, workspace, task_id, actor=None):
-        campaign_id = Task.objects.filter(
-            id=task_id, campaign__workspace=workspace, campaign__is_archived=False,
-        ).values_list("campaign_id", flat=True).first()
-        if campaign_id is None:
-            raise NotFound("Task not found.")
-
-        campaign = CampaignRevisionService.lock_campaign(workspace=workspace, campaign_id=campaign_id)
-        task = Task.objects.select_for_update(of=("self",)).filter(
-            id=task_id, campaign__workspace=workspace, campaign__is_archived=False
-        ).first()
-        if task is None:
-            raise NotFound("Task not found.")
+        campaign, task = CampaignRevisionService.lock_task(workspace=workspace, task_id=task_id)
 
         from campaignflow.approvals.models import TaskApproval, ApprovalStatus
 
@@ -234,7 +214,7 @@ class TaskDependencyService:
             adjacency.setdefault(source, set()).add(target)
 
         stack = [depends_on_task_id]
-        visited = set()
+        visited = {depends_on_task_id}
 
         while stack:
             current = stack.pop()
@@ -242,11 +222,10 @@ class TaskDependencyService:
             if current == task_id:
                 return True
 
-            if current in visited:
-                continue
-
-            visited.add(current)
-            stack.extend(adjacency.get(current, set()) - visited)
+            for neighbor in adjacency.get(current, ()):
+                if neighbor not in visited:
+                    visited.add(neighbor)
+                    stack.append(neighbor)
 
         return False
 
@@ -256,12 +235,7 @@ class TaskDependencyService:
         if str(task_id) == str(depends_on_task_id):
             raise ValidationError({"depends_on_task_id": "A task cannot depend on itself."})
 
-        campaign_id = Task.objects.filter(id=task_id,campaign__workspace=workspace,campaign__is_archived=False,).values_list("campaign_id", flat=True).first()
-
-        if campaign_id is None:
-            raise NotFound("Task not found.")
-
-        campaign = CampaignRevisionService.lock_campaign(workspace=workspace, campaign_id=campaign_id,)
+        campaign = CampaignRevisionService.lock_for_task(workspace=workspace, task_id=task_id)
 
         task = TaskDependencySelector.get_task(workspace=workspace, task_id=task_id,)
 
@@ -276,12 +250,12 @@ class TaskDependencyService:
         if task.campaign_id != depends_on_task.campaign_id:
             raise ValidationError({"depends_on_task_id": ("Tasks must belong to the same campaign.")})
 
-        if TaskDependency.objects.filter(task=task, depends_on_task=depends_on_task,).exists():
+        if TaskDependencySelector.exists(workspace=workspace, task_id=task.id, depends_on_task_id=depends_on_task.id):
             raise ValidationError({"depends_on_task_id": "This dependency already exists."})
 
         graph = TaskDependencySelector.get_campaign_graph(workspace=workspace, campaign_id=campaign.id,)
 
-        if cls.creates_cycle(graph=graph, task_id=task.id, depends_on_task_id=depends_on_task.id,):
+        if cls.creates_cycle(graph=graph.iterator(chunk_size=2000), task_id=task.id, depends_on_task_id=depends_on_task.id,):
             raise ValidationError({"depends_on_task_id": "Circular dependency detected."})
 
         dependency = TaskDependency(task=task, depends_on_task=depends_on_task, lag_hours=lag_hours,)
@@ -289,11 +263,7 @@ class TaskDependencyService:
         try:
             dependency.full_clean()
         except DjangoValidationError as exc:
-            raise ValidationError(
-                exc.message_dict
-                if hasattr(exc, "message_dict")
-                else exc.messages
-            )
+            raise ValidationError(exc.message_dict if hasattr(exc, "message_dict") else exc.messages)
 
         dependency.save()
 
@@ -315,12 +285,7 @@ class TaskDependencyService:
     @staticmethod
     @transaction.atomic
     def delete_dependency(*, workspace, task_id, dependency_id, actor,):
-        campaign_id = Task.objects.filter(id=task_id, campaign__workspace=workspace, campaign__is_archived=False,).values_list("campaign_id", flat=True).first()
-
-        if campaign_id is None:
-            raise NotFound("Task not found.")
-
-        campaign = CampaignRevisionService.lock_campaign(workspace=workspace, campaign_id=campaign_id,)
+        campaign = CampaignRevisionService.lock_for_task(workspace=workspace, task_id=task_id)
 
         dependency = TaskDependencySelector.get_dependency(workspace=workspace, task_id=task_id, dependency_id=dependency_id,)
 
@@ -366,33 +331,19 @@ class TaskStatusService:
         ]
 
         if blocking_tasks:
-            raise ValidationError({
-                "dependencies": "Cannot start task while prerequisite tasks are incomplete.",
-                "blocking_tasks": blocking_tasks,
-            })
+            raise ValidationError({"dependencies": "Cannot start task while prerequisite tasks are incomplete.", "blocking_tasks": blocking_tasks})
 
     @classmethod
     @transaction.atomic
     def change_status(cls, *, workspace, task_id, new_status, changed_by, approval_context=False):
-        campaign_id = Task.objects.filter(
-            id=task_id, campaign__workspace=workspace, campaign__is_archived=False,
-        ).values_list("campaign_id", flat=True).first()
-        if campaign_id is None:
-            raise NotFound("Task not found.")
-
-        campaign = CampaignRevisionService.lock_campaign(workspace=workspace, campaign_id=campaign_id)
-        task = TaskStatusSelector.get_task(workspace=workspace, task_id=task_id, for_update=True)
-        if task is None:
-            raise NotFound("Task not found.")
+        campaign, task = CampaignRevisionService.lock_task(workspace=workspace, task_id=task_id)
 
         if task.status == new_status:
             return task
 
         allowed = cls.ALLOWED_TRANSITIONS.get(task.status, set())
         if new_status not in allowed:
-            raise ValidationError({
-                "status": f"Cannot change task status from '{task.status}' to '{new_status}'."
-            })
+            raise ValidationError({"status": f"Cannot change task status from '{task.status}' to '{new_status}'."})
 
         approval_statuses = {
             TaskStatus.IN_REVIEW,
@@ -428,20 +379,16 @@ class TaskCommentService:
     @classmethod
     @transaction.atomic
     def create_comment(cls, *, workspace, task_id, author, content):
-        task = TaskCommentSelector.get_task(workspace=workspace, task_id=task_id)
-        if task is None:
-            raise NotFound("Task not found.")
+        _, task = CampaignRevisionService.lock_task(workspace=workspace, task_id=task_id)
 
         comment = TaskComment.objects.create(task=task, author=author, content=cls.validate_content(content))
-        TaskActivityService.record(
-            task=task, actor=author, action=TaskActivityType.COMMENT_ADDED,
-            metadata={"comment_id": str(comment.id)},
-        )
+        TaskActivityService.record(task=task, actor=author, action=TaskActivityType.COMMENT_ADDED, metadata={"comment_id": str(comment.id)})
         return comment
 
     @classmethod
     @transaction.atomic
     def update_comment(cls, *, workspace, task_id, comment_id, user, membership, content):
+        CampaignRevisionService.lock_task(workspace=workspace, task_id=task_id)
         comment = TaskCommentSelector.get_comment(workspace=workspace, task_id=task_id, comment_id=comment_id, for_update=True)
         if comment is None or comment.task.campaign.is_archived:
             raise NotFound("Comment not found.")
@@ -455,15 +402,13 @@ class TaskCommentService:
         comment.content = new_content
         comment.save(update_fields=["content", "updated_at"])
 
-        TaskActivityService.record(
-            task=comment.task, actor=user, action=TaskActivityType.COMMENT_UPDATED,
-            metadata={"comment_id": str(comment.id)},
-        )
+        TaskActivityService.record(task=comment.task, actor=user, action=TaskActivityType.COMMENT_UPDATED, metadata={"comment_id": str(comment.id)})
         return comment
 
     @classmethod
     @transaction.atomic
     def delete_comment(cls, *, workspace, task_id, comment_id, user, membership):
+        CampaignRevisionService.lock_task(workspace=workspace, task_id=task_id)
         comment = TaskCommentSelector.get_comment(workspace=workspace, task_id=task_id, comment_id=comment_id, for_update=True)
         if comment is None or comment.task.campaign.is_archived:
             raise NotFound("Comment not found.")
@@ -474,7 +419,4 @@ class TaskCommentService:
         comment.deleted_at = timezone.now()
         comment.save(update_fields=["is_deleted", "deleted_at", "updated_at"])
 
-        TaskActivityService.record(
-            task=comment.task, actor=user, action=TaskActivityType.COMMENT_DELETED,
-            metadata={"comment_id": str(comment.id)},
-        )
+        TaskActivityService.record(task=comment.task, actor=user, action=TaskActivityType.COMMENT_DELETED, metadata={"comment_id": str(comment.id)})

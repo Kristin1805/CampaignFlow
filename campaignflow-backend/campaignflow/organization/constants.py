@@ -1,0 +1,121 @@
+from datetime import time, timedelta
+from decimal import Decimal
+
+
+# Workspace defaults
+
+WORKSPACE_DEFAULT_TIMEZONE = "Europe/Sofia"
+WORKSPACE_DEFAULT_WORKING_DAYS = (0, 1, 2, 3, 4)
+WORKSPACE_DEFAULT_WORKING_HOURS = 8
+
+WORKSPACE_NAME_MAX_LENGTH = 150
+WORKSPACE_TIMEZONE_MAX_LENGTH = 64
+
+WORKSPACE_MIN_WORKING_HOURS = 1
+WORKSPACE_MAX_WORKING_HOURS = 24
+
+VALID_WORKING_DAYS = frozenset(range(7))
+MAX_WORKING_DAYS = 7
+
+
+# Workspace roles
+
+WORKSPACE_ADMIN_ROLES = frozenset({"admin"})
+WORKSPACE_MANAGEMENT_ROLES = frozenset({"admin", "manager"})
+WORKSPACE_CONTRIBUTOR_ROLES = frozenset({"admin", "manager", "member"})
+WORKSPACE_VIEWER_ROLES = frozenset({"admin", "manager", "member", "guest"})
+
+
+# Writable fields
+
+WORKSPACE_UPDATE_FIELDS = frozenset({
+    "name", "timezone", "working_days", "working_hours_per_day",
+})
+
+WORKSPACE_RESOURCE_FIELDS = frozenset({
+    "timezone", "working_days", "working_hours_per_day",
+})
+
+WORKSPACE_AVAILABILITY_UPDATE_FIELDS = frozenset({
+    "working_days", "working_hours_per_day",
+})
+
+WORKSPACE_PROTECTED_FIELDS = frozenset({
+    "id", "created_by", "created_by_id", "created_at", "updated_at",
+})
+
+
+# Skills
+
+SKILL_CODE_MAX_LENGTH = 100
+SKILL_NAME_MAX_LENGTH = 150
+
+
+# Invitations
+
+INVITATION_EXPIRATION_DAYS = 7
+INVITATION_EXPIRATION_DELTA = timedelta(days=INVITATION_EXPIRATION_DAYS)
+
+INVITATION_EMAIL_MAX_LENGTH = 254
+INVITATION_TOKEN_BYTES = 32
+INVITATION_TOKEN_MAX_LENGTH = 256
+INVITATION_TOKEN_HASH_LENGTH = 64
+
+INVITATION_EMAIL_MAX_RETRIES = 3
+INVITATION_EMAIL_RETRY_BACKOFF_MAX = 300
+INVITATION_EMAIL_RETRY_BACKOFF = True
+INVITATION_EMAIL_RETRY_JITTER = True
+
+
+# Availability and time off
+
+TIME_OFF_REASON_MAX_LENGTH = 255
+
+CAPACITY_MAX_PERIOD_DAYS = 90
+
+
+# Workload
+
+WORKLOAD_DEFAULT_PERIOD_DAYS = 7
+WORKLOAD_MAX_PERIOD_DAYS = 90
+WORKLOAD_DEFAULT_DAY_START = time(9, 0)
+
+WORKLOAD_ZERO = Decimal("0.00")
+WORKLOAD_PRECISION = Decimal("0.01")
+
+WORKLOAD_BALANCED_THRESHOLD = Decimal("50")
+WORKLOAD_FULLY_BOOKED_THRESHOLD = Decimal("90")
+WORKLOAD_OVERLOADED_THRESHOLD = Decimal("100")
+
+WORKLOAD_HOURS_MAX_DIGITS = 14
+WORKLOAD_UTILIZATION_MAX_DIGITS = 18
+WORKLOAD_DECIMAL_PLACES = 2
+
+
+# Pagination
+
+ORGANIZATION_PAGE_SIZE = 20
+ORGANIZATION_MAX_PAGE_SIZE = 100
+
+ORGANIZATION_ADMIN_PAGE_SIZE = 50
+
+
+# Query processing
+
+ORGANIZATION_QUERY_CHUNK_SIZE = 1000
+
+
+# Ordering
+
+WORKSPACE_DEFAULT_ORDERING = ("name", "id")
+WORKSPACE_MEMBERSHIP_ORDERING = ("workspace__name", "workspace_id")
+WORKSPACE_MEMBER_DEFAULT_ORDERING = ("user__email", "id")
+WORKSPACE_MEMBER_HISTORY_ORDERING = ("created_at", "id")
+
+INVITATION_DEFAULT_ORDERING = ("-created_at", "-id")
+INVITATION_EXPIRATION_ORDERING = ("expires_at", "id")
+
+SKILL_DEFAULT_ORDERING = ("name", "id")
+MEMBER_SKILL_DEFAULT_ORDERING = ("skill__name", "skill_id")
+
+TIME_OFF_DEFAULT_ORDERING = ("start_date", "end_date", "id")

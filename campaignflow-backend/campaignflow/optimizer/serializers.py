@@ -1,8 +1,14 @@
+from datetime import datetime
 from decimal import Decimal
+
+from django.utils.dateparse import parse_datetime
+from django.utils.timezone import is_naive
 from rest_framework import serializers as s
 from campaignflow.optimizer.models import OptimizationRun, Risk
 from campaignflow.optimizer.constants import MAX_APPLY_EDITS, HISTORY_MAX_PAGE_SIZE
 from campaignflow.tasks.enums import TaskStatus
+from campaignflow.optimizer.services import OptimizationHistoryService, CampaignScheduleService
+
 
 class StrictSerializer(s.Serializer):
     def to_internal_value(self, data):
@@ -10,16 +16,17 @@ class StrictSerializer(s.Serializer):
             raise s.ValidationError({key: 'Unknown field.' for key in sorted(unknown)})
         return super().to_internal_value(data)
 
+
 class AwareDateTimeField(s.DateTimeField):
     def to_internal_value(self, value):
-        from django.utils.dateparse import parse_datetime
-        from django.utils.timezone import is_naive
         try:
             parsed = parse_datetime(value) if isinstance(value, str) else value
-            if parsed is None or is_naive(parsed): raise ValueError
+            if not isinstance(parsed, datetime) or is_naive(parsed):
+                raise ValueError
         except (ValueError, TypeError, AttributeError, OverflowError):
             raise s.ValidationError('Expected a timezone-aware ISO 8601 datetime.')
-        return super().to_internal_value(value)
+        return super().to_internal_value(parsed)
+
 
 class OptimizationTaskEditSerializer(StrictSerializer):
     task_id = s.UUIDField()
@@ -32,17 +39,28 @@ class OptimizationTaskEditSerializer(StrictSerializer):
     is_critical = s.BooleanField(required=False)
     slack_hours = s.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal('0'), required=False, allow_null=True)
     def validate(self, attrs):
-        if 'due_at' in attrs and 'must_finish_by' in attrs: raise s.ValidationError({'due_at': 'Provide either due_at or must_finish_by, not both.'})
-        if attrs.get('planned_start') is not None and attrs.get('planned_end') is not None and attrs['planned_start'] > attrs['planned_end']: raise s.ValidationError({'planned_end': 'Planned end must be on or after planned start.'})
+        if 'due_at' in attrs and 'must_finish_by' in attrs:
+            raise s.ValidationError({'due_at': 'Provide either due_at or must_finish_by, not both.'})
+        if attrs.get('planned_start') is not None and attrs.get('planned_end') is not None and attrs['planned_start'] > attrs['planned_end']:
+            raise s.ValidationError({'planned_end': 'Planned end must be on or after planned start.'})
         return attrs
+
 
 class OptimizationApplyInputSerializer(StrictSerializer):
     edits = OptimizationTaskEditSerializer(many=True, required=False, max_length=MAX_APPLY_EDITS)
     def validate_edits(self, edits):
-        if len({e['task_id'] for e in edits}) != len(edits): raise s.ValidationError('Duplicate task ID.')
+        if len({edit['task_id'] for edit in edits}) != len(edits):
+            raise s.ValidationError('Duplicate task ID.')
         return edits
 
-class OptimizationApplyOutputSerializer(s.ModelSerializer):
+
+class OptimizationAppliedMixin:
+    def get_applied(self, obj):
+        return obj.applied_at is not None
+
+
+
+class OptimizationApplyOutputSerializer(OptimizationAppliedMixin, s.ModelSerializer):
     run_id = s.UUIDField(source='id', read_only=True)
     campaign_id = s.UUIDField(read_only=True)
     applied = s.SerializerMethodField()
@@ -51,7 +69,7 @@ class OptimizationApplyOutputSerializer(s.ModelSerializer):
         model = OptimizationRun
         fields = ('run_id','campaign_id','feasible','campaign_revision','current_campaign_revision','applied','applied_at')
         read_only_fields = fields
-    def get_applied(self, obj): return obj.applied_at is not None
+
 
 class OptimizationPreviewOutputSerializer(s.Serializer):
     run_id = s.UUIDField()
@@ -76,7 +94,8 @@ class OptimizationRequestedBySerializer(s.Serializer):
     id = s.ReadOnlyField()
     email = s.EmailField(read_only=True)
 
-class OptimizationHistoryOutputSerializer(s.ModelSerializer):
+
+class OptimizationHistoryOutputSerializer(OptimizationAppliedMixin, s.ModelSerializer):
     run_id = s.UUIDField(source='id', read_only=True)
     campaign_id = s.UUIDField(read_only=True)
     requested_by = OptimizationRequestedBySerializer(read_only=True)
@@ -85,7 +104,7 @@ class OptimizationHistoryOutputSerializer(s.ModelSerializer):
         model = OptimizationRun
         fields = ('run_id','campaign_id','requested_by','feasible','risk','makespan_hours','engine_version','duration_ms','campaign_revision','applied','applied_at','created_at')
         read_only_fields = fields
-    def get_applied(self, obj): return obj.applied_at is not None
+
 
 class OptimizationDetailsOutputSerializer(OptimizationHistoryOutputSerializer):
     current_campaign_revision = s.IntegerField(source='campaign.revision', read_only=True)
@@ -98,12 +117,16 @@ class OptimizationDetailsOutputSerializer(OptimizationHistoryOutputSerializer):
         fields = OptimizationHistoryOutputSerializer.Meta.fields + ('current_campaign_revision','stale','input_json','output_json','schedule','critical_path','changes','must_finish_by')
         read_only_fields = fields
     def get_stale(self, obj):
-        from campaignflow.optimizer.services import OptimizationHistoryService
         return OptimizationHistoryService.is_stale(optimization_run=obj)
-    def get_schedule(self, obj): return obj.output_json.get('schedule', [])
-    def get_critical_path(self, obj): return obj.output_json.get('critical_path', [])
-    def get_changes(self, obj): return obj.output_json.get('changes', [])
-    def get_must_finish_by(self, obj): return obj.output_json.get('must_finish_by', [])
+    def get_schedule(self, obj):
+        return obj.output_json.get('schedule', [])
+    def get_critical_path(self, obj):
+        return obj.output_json.get('critical_path', [])
+    def get_changes(self, obj):
+        return obj.output_json.get('changes', [])
+    def get_must_finish_by(self, obj):
+        return obj.output_json.get('must_finish_by', [])
+
 
 class CampaignScheduleFilterSerializer(StrictSerializer):
     assignee_id = s.UUIDField(required=False)
@@ -135,7 +158,6 @@ class CampaignScheduleTaskSerializer(s.Serializer):
     is_critical = s.BooleanField()
     is_scheduled = s.SerializerMethodField()
     def get_is_scheduled(self, obj):
-        from campaignflow.optimizer.services import CampaignScheduleService
         return CampaignScheduleService.is_task_scheduled(task=obj)
 
 class CampaignScheduleDependencySerializer(s.Serializer):

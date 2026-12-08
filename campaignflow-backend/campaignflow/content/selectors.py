@@ -2,12 +2,14 @@ from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from django.db.models import Q, F, Count
+from django.db.models.functions import Substr
 from django.utils import timezone
 
 from campaignflow.campaigns.models import Campaign
 from campaignflow.content.calendar import CalendarPeriod
 from campaignflow.content.constants import (
     CALENDAR_TERMINAL_STATUSES, POSTING_PLAN_ORDERING_FIELDS,
+    POSTING_PLAN_SEARCH_FIELDS, POSTING_PLAN_DEFAULT_ORDERING,
 )
 from campaignflow.content.enums import ContentStatus, PostingPlanView
 from campaignflow.content.models import (
@@ -34,22 +36,35 @@ class ContentSelector:
         ).select_related("workspace").first()
 
     @staticmethod
-    def get_base_queryset(*, workspace):
-        return ContentItem.objects.filter(
-            campaign__workspace=workspace, campaign__is_archived=False,
-        ).select_related(
+    def get_scoped_queryset(*, workspace):
+        return ContentItem.objects.filter(campaign__workspace=workspace, campaign__is_archived=False)
+
+    @classmethod
+    def get_base_queryset(cls, *, workspace):
+        return cls.get_scoped_queryset(workspace=workspace).select_related(
             "campaign", "campaign__workspace", "platform", "content_format",
             "assignee", "assignee__user", "created_by", "updated_by",
         )
 
+    @staticmethod
+    def get_campaigns_by_ids(*, workspace, campaign_ids):
+        return Campaign.objects.filter(workspace=workspace, is_archived=False, id__in=campaign_ids).select_related("workspace").in_bulk()
+
+    @staticmethod
+    def get_assignable_members_by_ids(*, workspace, member_ids):
+        return WorkspaceMember.objects.filter(workspace=workspace, user__is_active=True, id__in=member_ids).exclude(role=WorkspaceMember.Role.GUEST).select_related("user").in_bulk()
+
+    @staticmethod
+    def get_related_tasks_by_ids(*, workspace, task_ids):
+        return Task.objects.filter(campaign__workspace=workspace, campaign__is_archived=False, id__in=task_ids).in_bulk()
+
     @classmethod
-    def get_reference_content_items(cls, *, workspace, content_ids):
-        return ContentItem.objects.filter(
+    def get_reference_content_items(cls, *, workspace, content_ids, fields=None):
+        queryset = cls.get_scoped_queryset(workspace=workspace).filter(
             id__in=content_ids,
-            campaign__workspace=workspace,
-            campaign__is_archived=False,
             is_archived=False,
         ).order_by("id")
+        return queryset.only("id", *fields) if fields is not None else queryset
 
     @classmethod
     def get_by_id(cls, *, workspace, content_id, include_archived=False):
@@ -65,12 +80,10 @@ class ContentSelector:
         if not search:
             return queryset
 
-        return queryset.filter(
-            Q(title__icontains=search)
-            | Q(topic__icontains=search)
-            | Q(copy__icontains=search)
-            | Q(description__icontains=search)
-        )
+        condition = Q()
+        for field in POSTING_PLAN_SEARCH_FIELDS:
+            condition |= Q(**{f"{field}__icontains": search})
+        return queryset.filter(condition)
 
     @classmethod
     def get_content(cls, *, workspace, filters=None):
@@ -120,7 +133,7 @@ class ContentSelector:
         if ordering == "-publication_at":
             return queryset.order_by(F("publication_at").desc(nulls_last=True), "id")
 
-        return queryset.order_by(ordering, "id")
+        return queryset.order_by(ordering, "-id" if ordering.startswith("-") else "id")
 
     @staticmethod
     def get_status_history(*, content_item):
@@ -153,6 +166,10 @@ class ContentSelector:
 class ContentPlatformSelector:
 
     @staticmethod
+    def get_by_ids(*, workspace, platform_ids):
+        return ContentPlatform.objects.filter(workspace=workspace, id__in=platform_ids).in_bulk()
+
+    @staticmethod
     def get_platforms(*, workspace):
         return ContentPlatform.objects.filter(workspace=workspace).order_by("name", "id")
 
@@ -162,6 +179,10 @@ class ContentPlatformSelector:
 
 
 class ContentFormatSelector:
+
+    @staticmethod
+    def get_by_ids(*, workspace, format_ids):
+        return ContentFormat.objects.filter(workspace=workspace, id__in=format_ids).in_bulk()
 
     @staticmethod
     def get_formats(*, workspace):
@@ -200,14 +221,21 @@ class ContentCalendarSelector:
         return queryset
 
     @classmethod
-    def get_calendar_events(cls, *, workspace, period, filters=None):
-        return cls.get_filtered_queryset(workspace=workspace, filters=filters).filter(
+    def get_calendar_events(cls, *, workspace, period, filters=None, lightweight=False):
+        queryset = cls.get_filtered_queryset(workspace=workspace, filters=filters).filter(
             publication_at__gte=period["start_at"],
             publication_at__lt=period["end_at"],
         ).defer(
             "description", "creative_instructions", "internal_notes",
             "destination_url", "utm_url", "hashtags", "cta",
         ).order_by("publication_at", "id")
+
+        if lightweight:
+            queryset = queryset.select_related(None).select_related(
+                "campaign", "campaign__workspace", "platform", "content_format", "assignee", "assignee__user",
+            ).annotate(calendar_copy_preview=Substr("copy", 1, 200)).defer("copy")
+
+        return queryset
 
     @classmethod
     def get_unscheduled_content(cls, *, workspace, filters=None):
@@ -294,7 +322,7 @@ class PostingPlanSelector:
                 publication_at__lt=timezone.now(),
             ).exclude(status__in=CALENDAR_TERMINAL_STATUSES)
 
-        ordering = filters.get("ordering", "publication_at")
+        ordering = filters.get("ordering", POSTING_PLAN_DEFAULT_ORDERING)
         descending = ordering.startswith("-")
         field = POSTING_PLAN_ORDERING_FIELDS.get(ordering.lstrip("-"), "publication_at")
 
@@ -305,7 +333,7 @@ class PostingPlanSelector:
     @staticmethod
     def get_summary(*, queryset):
         now = timezone.now()
-        queryset = queryset.order_by()
+        queryset = queryset.select_related(None).order_by()
 
         summary = queryset.aggregate(
             total_publications=Count("id"),

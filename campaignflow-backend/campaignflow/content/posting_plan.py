@@ -6,6 +6,7 @@ from campaignflow.content.constants import (
     POSTING_PLAN_COLUMN_DEFINITIONS,
     POSTING_PLAN_COLUMN_IDS,
     POSTING_PLAN_DEFAULT_VISIBLE_COLUMNS,
+    POSTING_PLAN_DEFAULT_ORDERING,
 )
 from campaignflow.content.enums import ContentStatus, PostingPlanGrouping
 from campaignflow.content.selectors import ContentPlatformSelector, ContentFormatSelector
@@ -14,8 +15,8 @@ from campaignflow.content.selectors import ContentPlatformSelector, ContentForma
 class PostingPlanColumns:
 
     @staticmethod
-    def get_columns(*, workspace):
-        choices = {
+    def get_choices(*, workspace):
+        return {
             "status": [
                 {"value": value, "label": label}
                 for value, label in ContentStatus.choices
@@ -30,12 +31,12 @@ class PostingPlanColumns:
             ],
         }
 
-        columns = []
+    @classmethod
+    def get_columns(cls, *, workspace):
+        choices = cls.get_choices(workspace=workspace)
 
-        for definition in POSTING_PLAN_COLUMN_DEFINITIONS:
-            field, label, data_type, editable, required, sortable, filterable, visible = definition
-
-            columns.append({
+        return [
+            {
                 "field": field,
                 "label": label,
                 "data_type": data_type,
@@ -45,9 +46,10 @@ class PostingPlanColumns:
                 "filterable": filterable,
                 "default_visible": visible,
                 "choices": choices.get(field, []),
-            })
-
-        return columns
+            }
+            for field, label, data_type, editable, required, sortable, filterable, visible
+            in POSTING_PLAN_COLUMN_DEFINITIONS
+        ]
 
 
 class PostingPlanPreferences:
@@ -58,7 +60,7 @@ class PostingPlanPreferences:
             "visible_columns": list(POSTING_PLAN_DEFAULT_VISIBLE_COLUMNS),
             "column_order": list(POSTING_PLAN_COLUMN_IDS),
             "column_widths": {},
-            "default_ordering": "publication_at",
+            "default_ordering": POSTING_PLAN_DEFAULT_ORDERING,
             "default_grouping": PostingPlanGrouping.NONE,
             "default_filters": {},
         }
@@ -86,88 +88,88 @@ class PostingPlanPreferences:
 
 class PostingPlanGroupingCalculator:
 
-    DATE_GROUPINGS = {
+    DATE_GROUPINGS = frozenset({
         PostingPlanGrouping.DATE,
         PostingPlanGrouping.WEEK,
         PostingPlanGrouping.MONTH,
-    }
+    })
+
+    @staticmethod
+    def create_group(*, key, label):
+        return {
+            "key": str(key),
+            "label": label,
+        }
 
     @classmethod
-    def get_group(cls, *, content_item, grouping, timezone_name):
+    def get_date_group(cls, *, local_date, grouping):
+        if grouping == PostingPlanGrouping.DATE:
+            date_key = local_date.isoformat()
+
+            return cls.create_group(key=date_key, label=date_key)
+
+        if grouping == PostingPlanGrouping.WEEK:
+            week_start = local_date - timedelta(days=local_date.weekday())
+            week_end = week_start + timedelta(days=6)
+            week_key = week_start.isoformat()
+
+            return cls.create_group(
+                key=week_key, label=f"{week_key} - {week_end.isoformat()}",
+            )
+
+        if grouping == PostingPlanGrouping.MONTH:
+            return cls.create_group(
+                key=f"{local_date.year:04d}-{local_date.month:02d}",
+                label=local_date.strftime("%B %Y"),
+            )
+
+        return None
+
+    @classmethod
+    def get_group(cls, *, content_item, grouping, timezone_name, local_datetime=None):
         if grouping == PostingPlanGrouping.NONE:
             return None
 
         if grouping == PostingPlanGrouping.CAMPAIGN:
-            return {
-                "key": str(content_item.campaign_id),
-                "label": content_item.campaign.name,
-            }
+            return cls.create_group(
+                key=content_item.campaign_id, label=content_item.campaign.name,
+            )
 
         if grouping == PostingPlanGrouping.PLATFORM:
-            return {
-                "key": str(content_item.platform_id),
-                "label": content_item.platform.name,
-            }
+            return cls.create_group(
+                key=content_item.platform_id, label=content_item.platform.name,
+            )
 
         if grouping == PostingPlanGrouping.FORMAT:
-            return {
-                "key": str(content_item.content_format_id),
-                "label": content_item.content_format.name,
-            }
+            return cls.create_group(
+                key=content_item.content_format_id, label=content_item.content_format.name,
+            )
 
         if grouping == PostingPlanGrouping.STATUS:
-            return {
-                "key": content_item.status,
-                "label": content_item.get_status_display(),
-            }
+            return cls.create_group(
+                key=content_item.status, label=content_item.get_status_display(),
+            )
 
         if grouping == PostingPlanGrouping.ASSIGNEE:
             if content_item.assignee_id is None:
-                return {
-                    "key": "unassigned",
-                    "label": "Unassigned",
-                }
+                return cls.create_group(key="unassigned", label="Unassigned")
 
-            return {
-                "key": str(content_item.assignee_id),
-                "label": content_item.assignee.user.email,
-            }
+            return cls.create_group(
+                key=content_item.assignee_id, label=content_item.assignee.user.email,
+            )
 
         if grouping not in cls.DATE_GROUPINGS:
             return None
 
         if content_item.publication_at is None:
-            return {
-                "key": "unscheduled",
-                "label": "Unscheduled",
-            }
+            return cls.create_group(key="unscheduled", label="Unscheduled")
 
-        local_date = content_item.publication_at.astimezone(
-            ZoneInfo(timezone_name),
-        ).date()
+        if local_datetime is None:
+            local_datetime = content_item.publication_at.astimezone(ZoneInfo(timezone_name))
 
-        if grouping == PostingPlanGrouping.DATE:
-            return {
-                "key": local_date.isoformat(),
-                "label": local_date.isoformat(),
-            }
-
-        if grouping == PostingPlanGrouping.WEEK:
-            week_start = local_date - timedelta(days=local_date.weekday())
-            week_end = week_start + timedelta(days=6)
-
-            return {
-                "key": week_start.isoformat(),
-                "label": f"{week_start.isoformat()} - {week_end.isoformat()}",
-            }
-
-        if grouping == PostingPlanGrouping.MONTH:
-            return {
-                "key": f"{local_date.year:04d}-{local_date.month:02d}",
-                "label": local_date.strftime("%B %Y"),
-            }
-
-        return None
+        return cls.get_date_group(
+            local_date=local_datetime.date(), grouping=grouping,
+        )
 
     @staticmethod
     def group_rows(*, rows):
@@ -180,16 +182,19 @@ class PostingPlanGroupingCalculator:
                 continue
 
             key = group["key"]
+            current_group = groups.get(key)
 
-            if key not in groups:
-                groups[key] = {
+            if current_group is None:
+                current_group = {
                     "key": key,
                     "label": group["label"],
                     "total": 0,
                     "content_ids": [],
                 }
 
-            groups[key]["total"] += 1
-            groups[key]["content_ids"].append(row["id"])
+                groups[key] = current_group
+
+            current_group["total"] += 1
+            current_group["content_ids"].append(row["id"])
 
         return list(groups.values())

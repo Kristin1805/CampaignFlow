@@ -1,11 +1,10 @@
 from decimal import Decimal
 
-from rest_framework import serializers, status
-from rest_framework.exceptions import NotFound, PermissionDenied
+from rest_framework import status
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.response import Response
 
 from campaignflow.core.apis import PrivateApi
-from campaignflow.organization.enums import WorkloadStatus
 from campaignflow.organization.models import WorkspaceMember
 from campaignflow.organization.permissions import WorkspacePermission, WorkspaceAvailabilityPermission
 from campaignflow.organization.selectors import WorkspaceSelector, WorkspaceInvitationSelector, WorkspaceMemberSelector, \
@@ -13,37 +12,55 @@ from campaignflow.organization.selectors import WorkspaceSelector, WorkspaceInvi
 from campaignflow.organization.services import WorkspaceService, WorkspaceInvitationService, WorkspaceMemberService, \
     WorkspaceMemberSkillService, WorkspaceMemberAvailabilityService, WorkspaceMemberTimeOffService, \
     WorkspaceCapacityService, WorkspaceWorkloadService
-from campaignflow.organization.validators import validate_timezone, validate_working_days
 from campaignflow.tasks.selectors import TaskWorkloadSelector
+from campaignflow.organization.serializers import (
+    WorkspaceOutputSerializer, WorkspaceListCreateInputSerializer, WorkspaceDetailInputSerializer,
+    WorkspaceInvitationListCreateInputSerializer, WorkspaceInvitationListCreateOutputSerializer, WorkspaceInvitationAcceptOutputSerializer,
+    WorkspaceMemberOutputSerializer, WorkspaceMemberDetailInputSerializer, SkillListOutputSerializer,
+    WorkspaceMemberSkillListCreateInputSerializer, WorkspaceMemberSkillListCreateOutputSerializer, WorkspaceMemberAvailabilityInputSerializer,
+    WorkspaceMemberAvailabilityOutputSerializer, WorkspaceMemberTimeOffListCreateInputSerializer, WorkspaceMemberTimeOffListCreateOutputSerializer,
+    WorkspaceCapacityQuerySerializer, WorkspaceMemberCapacityOutputSerializer, WorkspaceTeamCapacityOutputSerializer,
+    WorkspaceMemberWorkloadOutputSerializer, WorkspaceTeamWorkloadOutputSerializer, WorkspaceWorkloadFilterSerializer,
+    IndividualWorkloadFilterSerializer, WorkloadMetricsSerializer, WorkloadStatusMetricsSerializer,
+    DailyWorkloadSerializer, WeeklyWorkloadSerializer, CampaignWorkloadSerializer,
+    WorkloadConflictSerializer, MemberWorkloadSerializer, WorkspaceWorkloadSummarySerializer,
+    WorkspaceWorkloadTaskSummarySerializer, WorkspaceWorkloadOutputSerializer, IndividualWorkloadOutputSerializer,
+)
 
 
-class WorkspaceOutputSerializer(serializers.Serializer):
-    id = serializers.UUIDField()
-    name = serializers.CharField()
-    timezone = serializers.CharField()
-    working_days = serializers.ListField(child=serializers.IntegerField(),)
-    working_hours_per_day = serializers.IntegerField()
-    role = serializers.CharField()
+from campaignflow.organization.pagination import WorkspacePagination, WorkspaceInvitationPagination, WorkspaceMemberPagination, SkillPagination, WorkspaceMemberSkillPagination, WorkspaceMemberTimeOffPagination
 
 
-class WorkspaceListCreateApi(PrivateApi):
-    class InputSerializer(serializers.Serializer):
-        name = serializers.CharField(max_length=150, allow_blank=False,)
-        timezone = serializers.CharField(max_length=64, required=False, default="Europe/Sofia", validators=[validate_timezone],)
-        working_days = serializers.ListField(child=serializers.IntegerField(min_value=0, max_value=6,), required=False, validators=[validate_working_days],)
-        working_hours_per_day = serializers.IntegerField(min_value=1, max_value=24, required=False, default=8,)
+class OrganizationBaseApi(PrivateApi):
+    pagination_class = None
+
+    def paginate_results(self, *, request, queryset, transform):
+        duplicates = {key: "Multiple values are not allowed." for key in request.query_params if len(request.query_params.getlist(key)) > 1}
+        if duplicates:
+            raise ValidationError(duplicates)
+
+        paginator = self.pagination_class()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        return paginator.get_paginated_response(self.OutputSerializer(transform(page), many=True).data)
+
+    @staticmethod
+    def get_membership(*, workspace_id, user):
+        membership = WorkspaceSelector.get_membership(workspace_id=workspace_id, user=user)
+        if membership is None:
+            raise NotFound("Workspace not found.")
+        return membership
+
+
+class WorkspaceListCreateApi(OrganizationBaseApi):
+    pagination_class = WorkspacePagination
+    InputSerializer = WorkspaceListCreateInputSerializer
 
     OutputSerializer = WorkspaceOutputSerializer
 
     def get(self, request, *args, **kwargs):
         memberships = WorkspaceSelector.get_user_workspaces(user=request.user,)
 
-        results = [
-            WorkspaceSelector.serialize_workspace(workspace=membership.workspace, role=membership.role,).serialize()
-            for membership in memberships
-        ]
-
-        return Response(self.OutputSerializer(results, many=True).data, status=status.HTTP_200_OK,)
+        return self.paginate_results(request=request, queryset=memberships, transform=lambda page: [WorkspaceSelector.serialize_workspace(workspace=membership.workspace, role=membership.role).serialize() for membership in page])
 
     def post(self, request, *args, **kwargs):
         serializer = self.InputSerializer(data=request.data)
@@ -56,21 +73,14 @@ class WorkspaceListCreateApi(PrivateApi):
         return Response(self.OutputSerializer(result.serialize()).data, status=status.HTTP_201_CREATED,)
 
 
-class WorkspaceDetailApi(PrivateApi):
-    class InputSerializer(serializers.Serializer):
-        name = serializers.CharField(max_length=150, allow_blank=False, required=False,)
-        timezone = serializers.CharField(max_length=64, required=False, validators=[validate_timezone],)
-        working_days = serializers.ListField(child=serializers.IntegerField(min_value=0, max_value=6,), required=False, validators=[validate_working_days],)
-        working_hours_per_day = serializers.IntegerField(min_value=1, max_value=24, required=False,)
+class WorkspaceDetailApi(OrganizationBaseApi):
+    InputSerializer = WorkspaceDetailInputSerializer
 
     OutputSerializer = WorkspaceOutputSerializer
 
     @staticmethod
     def get_membership(*, workspace_id, user):
-        membership = WorkspaceSelector.get_membership(workspace_id=workspace_id, user=user,)
-
-        if membership is None:
-            raise NotFound("Workspace not found.")
+        membership = OrganizationBaseApi.get_membership(workspace_id=workspace_id, user=user)
 
         return membership
 
@@ -94,26 +104,15 @@ class WorkspaceDetailApi(PrivateApi):
         return Response(self.OutputSerializer(result.serialize()).data,)
 
 
-class WorkspaceInvitationListCreateApi(PrivateApi):
-    class InputSerializer(serializers.Serializer):
-        email = serializers.EmailField(max_length=254)
-        role = serializers.ChoiceField(choices=WorkspaceMember.Role.choices, default=WorkspaceMember.Role.MEMBER)
+class WorkspaceInvitationListCreateApi(OrganizationBaseApi):
+    pagination_class = WorkspaceInvitationPagination
+    InputSerializer = WorkspaceInvitationListCreateInputSerializer
 
-    class OutputSerializer(serializers.Serializer):
-        id = serializers.UUIDField()
-        workspace_id = serializers.UUIDField()
-        email = serializers.EmailField()
-        role = serializers.CharField()
-        status = serializers.CharField()
-        expires_at = serializers.DateTimeField()
-        created_at = serializers.DateTimeField()
+    OutputSerializer = WorkspaceInvitationListCreateOutputSerializer
 
     @staticmethod
     def get_workspace(*, workspace_id, user):
-        membership = WorkspaceSelector.get_membership(workspace_id=workspace_id, user=user)
-
-        if membership is None:
-            raise NotFound("Workspace not found.")
+        membership = OrganizationBaseApi.get_membership(workspace_id=workspace_id, user=user)
 
         if membership.role != WorkspaceMember.Role.ADMIN:
             raise PermissionDenied("Only workspace admins can manage invitations.")
@@ -124,12 +123,7 @@ class WorkspaceInvitationListCreateApi(PrivateApi):
         workspace = self.get_workspace(workspace_id=workspace_id, user=request.user)
         invitations = WorkspaceInvitationSelector.get_workspace_invitations(workspace=workspace)
 
-        results = [
-            WorkspaceInvitationSelector.serialize_invitation(invitation=invitation).serialize()
-            for invitation in invitations
-        ]
-
-        return Response(self.OutputSerializer(results, many=True).data, status=status.HTTP_200_OK)
+        return self.paginate_results(request=request, queryset=invitations, transform=lambda page: page)
 
     def post(self, request, workspace_id, *args, **kwargs):
         workspace = self.get_workspace(workspace_id=workspace_id, user=request.user)
@@ -138,19 +132,15 @@ class WorkspaceInvitationListCreateApi(PrivateApi):
         serializer.is_valid(raise_exception=True)
 
         service = WorkspaceInvitationService(workspace=workspace, acting_user=request.user)
-        invitation, token = service.create_invitation(**serializer.validated_data)
+        invitation, _ = service.create_invitation(**serializer.validated_data)
 
         result = WorkspaceInvitationSelector.serialize_invitation(invitation=invitation)
 
         return Response(self.OutputSerializer(result.serialize()).data, status=status.HTTP_201_CREATED)
 
 
-class WorkspaceInvitationAcceptApi(PrivateApi):
-    class OutputSerializer(serializers.Serializer):
-        id = serializers.UUIDField()
-        workspace_id = serializers.UUIDField()
-        user_id = serializers.UUIDField()
-        role = serializers.CharField()
+class WorkspaceInvitationAcceptApi(OrganizationBaseApi):
+    OutputSerializer = WorkspaceInvitationAcceptOutputSerializer
 
     def post(self, request, token, *args, **kwargs):
         member = WorkspaceInvitationService.accept_invitation(token=token, user=request.user)
@@ -163,7 +153,7 @@ class WorkspaceInvitationAcceptApi(PrivateApi):
         }).data, status=status.HTTP_200_OK)
 
 
-class WorkspaceInvitationRevokeApi(PrivateApi):
+class WorkspaceInvitationRevokeApi(OrganizationBaseApi):
     def delete(self, request, workspace_id, invitation_id, *args, **kwargs):
         workspace = WorkspaceInvitationListCreateApi.get_workspace(workspace_id=workspace_id, user=request.user)
         service = WorkspaceInvitationService(workspace=workspace, acting_user=request.user)
@@ -172,42 +162,26 @@ class WorkspaceInvitationRevokeApi(PrivateApi):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-class WorkspaceMemberOutputSerializer(serializers.Serializer):
-    id = serializers.UUIDField()
-    workspace_id = serializers.UUIDField()
-    user_id = serializers.UUIDField()
-    role = serializers.CharField()
-    created_at = serializers.DateTimeField()
-
-
-class WorkspaceMemberListApi(PrivateApi):
+class WorkspaceMemberListApi(OrganizationBaseApi):
+    pagination_class = WorkspaceMemberPagination
     OutputSerializer = WorkspaceMemberOutputSerializer
 
     def get(self, request, workspace_id, *args, **kwargs):
-        membership = WorkspaceSelector.get_membership(workspace_id=workspace_id, user=request.user)
-
-        if membership is None:
-            raise NotFound("Workspace not found.")
+        membership = OrganizationBaseApi.get_membership(workspace_id=workspace_id, user=request.user)
 
         members = WorkspaceMemberSelector.get_workspace_members(workspace=membership.workspace)
 
-        results = [WorkspaceMemberSelector.get_member_data(member) for member in members]
-
-        return Response(self.OutputSerializer(results, many=True).data, status=status.HTTP_200_OK)
+        return self.paginate_results(request=request, queryset=members, transform=lambda page: page)
 
 
-class WorkspaceMemberDetailApi(PrivateApi):
-    class InputSerializer(serializers.Serializer):
-        role = serializers.ChoiceField(choices=WorkspaceMember.Role.choices, required=True)
+class WorkspaceMemberDetailApi(OrganizationBaseApi):
+    InputSerializer = WorkspaceMemberDetailInputSerializer
 
     OutputSerializer = WorkspaceMemberOutputSerializer
 
     @staticmethod
     def get_workspace(*, workspace_id, user):
-        membership = WorkspaceSelector.get_membership(workspace_id=workspace_id, user=user)
-
-        if membership is None:
-            raise NotFound("Workspace not found.")
+        membership = OrganizationBaseApi.get_membership(workspace_id=workspace_id, user=user)
 
         return membership.workspace
 
@@ -257,37 +231,24 @@ class WorkspaceMemberDetailApi(PrivateApi):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-class SkillListApi(PrivateApi):
-    class OutputSerializer(serializers.Serializer):
-        id = serializers.UUIDField()
-        code = serializers.CharField()
-        name = serializers.CharField()
+class SkillListApi(OrganizationBaseApi):
+    pagination_class = SkillPagination
+    OutputSerializer = SkillListOutputSerializer
 
     def get(self, request, *args, **kwargs):
         skills = SkillSelector.get_all_skills()
-        results = [SkillSelector.get_skill_data(skill) for skill in skills]
-
-        return Response(self.OutputSerializer(results, many=True).data, status=status.HTTP_200_OK)
+        return self.paginate_results(request=request, queryset=skills, transform=lambda page: page)
 
 
-class WorkspaceMemberSkillListCreateApi(PrivateApi):
-    class InputSerializer(serializers.Serializer):
-        skill_id = serializers.UUIDField(required=True)
+class WorkspaceMemberSkillListCreateApi(OrganizationBaseApi):
+    pagination_class = WorkspaceMemberSkillPagination
+    InputSerializer = WorkspaceMemberSkillListCreateInputSerializer
 
-    class OutputSerializer(serializers.Serializer):
-        id = serializers.UUIDField()
-        workspace_member_id = serializers.UUIDField()
-        skill_id = serializers.UUIDField()
-        skill_code = serializers.CharField()
-        skill_name = serializers.CharField()
-        created_at = serializers.DateTimeField()
+    OutputSerializer = WorkspaceMemberSkillListCreateOutputSerializer
 
     @staticmethod
     def get_workspace_member(*, workspace_id, member_id, user):
-        membership = WorkspaceSelector.get_membership(workspace_id=workspace_id, user=user)
-
-        if membership is None:
-            raise NotFound("Workspace not found.")
+        membership = OrganizationBaseApi.get_membership(workspace_id=workspace_id, user=user)
 
         member = WorkspaceMemberSelector.get_by_id(workspace=membership.workspace, member_id=member_id)
 
@@ -300,9 +261,7 @@ class WorkspaceMemberSkillListCreateApi(PrivateApi):
         workspace, member = self.get_workspace_member(workspace_id=workspace_id, member_id=member_id, user=request.user)
 
         member_skills = SkillSelector.get_member_skills(workspace_member=member)
-        results = [SkillSelector.get_member_skill_data(member_skill) for member_skill in member_skills]
-
-        return Response(self.OutputSerializer(results, many=True).data, status=status.HTTP_200_OK)
+        return self.paginate_results(request=request, queryset=member_skills, transform=lambda page: [SkillSelector.get_member_skill_data(member_skill) for member_skill in page])
 
     def post(self, request, workspace_id, member_id, *args, **kwargs):
         workspace, member = self.get_workspace_member(workspace_id=workspace_id, member_id=member_id, user=request.user)
@@ -325,7 +284,7 @@ class WorkspaceMemberSkillListCreateApi(PrivateApi):
         return Response(self.OutputSerializer(result).data, status=status.HTTP_201_CREATED)
 
 
-class WorkspaceMemberSkillDeleteApi(PrivateApi):
+class WorkspaceMemberSkillDeleteApi(OrganizationBaseApi):
     def delete(self, request, workspace_id, member_id, skill_id, *args, **kwargs):
         workspace, member = WorkspaceMemberSkillListCreateApi.get_workspace_member(workspace_id=workspace_id, member_id=member_id, user=request.user,)
 
@@ -342,29 +301,14 @@ class WorkspaceMemberSkillDeleteApi(PrivateApi):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-class WorkspaceMemberAvailabilityApi(PrivateApi):
-    class InputSerializer(serializers.Serializer):
-        working_days = serializers.ListField(child=serializers.IntegerField(min_value=0, max_value=6), required=False, allow_null=True)
-        working_hours_per_day = serializers.IntegerField(min_value=1, max_value=24, required=False, allow_null=True)
+class WorkspaceMemberAvailabilityApi(OrganizationBaseApi):
+    InputSerializer = WorkspaceMemberAvailabilityInputSerializer
 
-        def validate_working_days(self, value):
-            if value is not None:
-                validate_working_days(value)
-            return value
-
-    class OutputSerializer(serializers.Serializer):
-        workspace_member_id = serializers.UUIDField()
-        working_days = serializers.ListField(child=serializers.IntegerField())
-        working_hours_per_day = serializers.IntegerField()
-        custom_working_days = serializers.ListField(child=serializers.IntegerField(), allow_null=True)
-        custom_working_hours_per_day = serializers.IntegerField(allow_null=True)
+    OutputSerializer = WorkspaceMemberAvailabilityOutputSerializer
 
     @staticmethod
     def get_workspace_member(*, workspace_id, member_id, user):
-        membership = WorkspaceSelector.get_membership(workspace_id=workspace_id, user=user)
-
-        if membership is None:
-            raise NotFound("Workspace not found.")
+        membership = OrganizationBaseApi.get_membership(workspace_id=workspace_id, user=user)
 
         member = WorkspaceMemberSelector.get_by_id(workspace=membership.workspace, member_id=member_id)
 
@@ -390,39 +334,25 @@ class WorkspaceMemberAvailabilityApi(PrivateApi):
 
         service = WorkspaceMemberAvailabilityService(workspace=workspace, acting_user=request.user)
         service.update(workspace_member=member, data=serializer.validated_data)
+        member.refresh_from_db()
 
         result = WorkspaceMemberAvailabilitySelector.get_effective_availability(workspace_member=member)
 
         return Response(self.OutputSerializer(result).data, status=status.HTTP_200_OK)
 
 
-class WorkspaceMemberTimeOffListCreateApi(PrivateApi):
-    class InputSerializer(serializers.Serializer):
-        start_date = serializers.DateField()
-        end_date = serializers.DateField()
-        reason = serializers.CharField(max_length=255, required=False, allow_blank=True, default="")
+class WorkspaceMemberTimeOffListCreateApi(OrganizationBaseApi):
+    pagination_class = WorkspaceMemberTimeOffPagination
+    InputSerializer = WorkspaceMemberTimeOffListCreateInputSerializer
 
-        def validate(self, attrs):
-            if attrs["start_date"] > attrs["end_date"]:
-                raise serializers.ValidationError({"end_date": "End date must be on or after start date."})
-            return attrs
-
-    class OutputSerializer(serializers.Serializer):
-        id = serializers.UUIDField()
-        workspace_member_id = serializers.UUIDField()
-        start_date = serializers.DateField()
-        end_date = serializers.DateField()
-        reason = serializers.CharField(allow_blank=True)
-        created_at = serializers.DateTimeField()
+    OutputSerializer = WorkspaceMemberTimeOffListCreateOutputSerializer
 
     def get(self, request, workspace_id, member_id, *args, **kwargs):
         workspace, member = WorkspaceMemberAvailabilityApi.get_workspace_member(workspace_id=workspace_id, member_id=member_id, user=request.user)
         WorkspaceAvailabilityPermission.require_view(user=request.user, workspace=workspace)
 
         time_off_periods = WorkspaceMemberTimeOffSelector.get_member_time_off(workspace_member=member)
-        results = [WorkspaceMemberTimeOffSelector.get_time_off_data(time_off) for time_off in time_off_periods]
-
-        return Response(self.OutputSerializer(results, many=True).data, status=status.HTTP_200_OK)
+        return self.paginate_results(request=request, queryset=time_off_periods, transform=lambda page: page)
 
     def post(self, request, workspace_id, member_id, *args, **kwargs):
         workspace, member = WorkspaceMemberAvailabilityApi.get_workspace_member(workspace_id=workspace_id, member_id=member_id, user=request.user)
@@ -439,7 +369,7 @@ class WorkspaceMemberTimeOffListCreateApi(PrivateApi):
         return Response(self.OutputSerializer(result).data, status=status.HTTP_201_CREATED)
 
 
-class WorkspaceMemberTimeOffDeleteApi(PrivateApi):
+class WorkspaceMemberTimeOffDeleteApi(OrganizationBaseApi):
     def delete(self, request, workspace_id, member_id, time_off_id, *args, **kwargs):
         workspace, member = WorkspaceMemberAvailabilityApi.get_workspace_member(workspace_id=workspace_id, member_id=member_id, user=request.user)
         WorkspaceAvailabilityPermission.require_manage(user=request.user, workspace=workspace, target_member=member)
@@ -450,58 +380,11 @@ class WorkspaceMemberTimeOffDeleteApi(PrivateApi):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-class WorkspaceCapacityQuerySerializer(serializers.Serializer):
-    start_date = serializers.DateField(required=True)
-    end_date = serializers.DateField(required=True)
-
-    def validate(self, attrs):
-        start_date = attrs["start_date"]
-        end_date = attrs["end_date"]
-
-        if start_date > end_date:
-            raise serializers.ValidationError({"end_date": "End date must be on or after start date."})
-
-        if (end_date - start_date).days > 365:
-            raise serializers.ValidationError({"end_date": "Date range cannot exceed 366 calendar days."})
-
-        return attrs
-
-
-class WorkspaceMemberCapacityOutputSerializer(serializers.Serializer):
-    class DailyCapacitySerializer(serializers.Serializer):
-        date = serializers.DateField()
-        is_working_day = serializers.BooleanField()
-        is_time_off = serializers.BooleanField()
-        available_hours = serializers.IntegerField()
-
-    workspace_member_id = serializers.UUIDField()
-    user_id = serializers.UUIDField()
-    start_date = serializers.DateField()
-    end_date = serializers.DateField()
-    working_days = serializers.ListField(child=serializers.IntegerField())
-    working_hours_per_day = serializers.IntegerField()
-    total_working_days = serializers.IntegerField()
-    unavailable_days = serializers.IntegerField()
-    total_available_hours = serializers.IntegerField()
-    daily_capacity = DailyCapacitySerializer(many=True)
-
-
-class WorkspaceTeamCapacityApi(PrivateApi):
-    class OutputSerializer(serializers.Serializer):
-        workspace_id = serializers.UUIDField()
-        start_date = serializers.DateField()
-        end_date = serializers.DateField()
-        total_members = serializers.IntegerField()
-        total_working_days = serializers.IntegerField()
-        total_unavailable_days = serializers.IntegerField()
-        total_available_hours = serializers.IntegerField()
-        members = WorkspaceMemberCapacityOutputSerializer(many=True)
+class WorkspaceTeamCapacityApi(OrganizationBaseApi):
+    OutputSerializer = WorkspaceTeamCapacityOutputSerializer
 
     def get(self, request, workspace_id, *args, **kwargs):
-        membership = WorkspaceSelector.get_membership(workspace_id=workspace_id, user=request.user)
-
-        if membership is None:
-            raise NotFound("Workspace not found.")
+        membership = OrganizationBaseApi.get_membership(workspace_id=workspace_id, user=request.user)
 
         serializer = WorkspaceCapacityQuerySerializer(data=request.query_params)
         serializer.is_valid(raise_exception=True)
@@ -511,14 +394,11 @@ class WorkspaceTeamCapacityApi(PrivateApi):
         return Response(self.OutputSerializer(result).data, status=status.HTTP_200_OK)
 
 
-class WorkspaceMemberCapacityApi(PrivateApi):
+class WorkspaceMemberCapacityApi(OrganizationBaseApi):
     OutputSerializer = WorkspaceMemberCapacityOutputSerializer
 
     def get(self, request, workspace_id, member_id, *args, **kwargs):
-        membership = WorkspaceSelector.get_membership(workspace_id=workspace_id, user=request.user)
-
-        if membership is None:
-            raise NotFound("Workspace not found.")
+        membership = OrganizationBaseApi.get_membership(workspace_id=workspace_id, user=request.user)
 
         serializer = WorkspaceCapacityQuerySerializer(data=request.query_params)
         serializer.is_valid(raise_exception=True)
@@ -533,39 +413,11 @@ class WorkspaceMemberCapacityApi(PrivateApi):
         return Response(self.OutputSerializer(result).data, status=status.HTTP_200_OK)
 
 
-class WorkspaceMemberWorkloadOutputSerializer(serializers.Serializer):
-    workspace_member_id = serializers.UUIDField()
-    user_id = serializers.UUIDField()
-    start_date = serializers.DateField()
-    end_date = serializers.DateField()
-    available_hours = serializers.DecimalField(max_digits=12, decimal_places=2)
-    assigned_hours = serializers.DecimalField(max_digits=12, decimal_places=2)
-    remaining_hours = serializers.DecimalField(max_digits=12, decimal_places=2)
-    utilization_percentage = serializers.DecimalField(max_digits=10, decimal_places=2, allow_null=True)
-    is_overloaded = serializers.BooleanField()
-    active_tasks_count = serializers.IntegerField()
-
-
-class WorkspaceTeamWorkloadApi(PrivateApi):
-    class OutputSerializer(serializers.Serializer):
-        workspace_id = serializers.UUIDField()
-        start_date = serializers.DateField()
-        end_date = serializers.DateField()
-        total_members = serializers.IntegerField()
-        available_hours = serializers.DecimalField(max_digits=12, decimal_places=2)
-        assigned_hours = serializers.DecimalField(max_digits=12, decimal_places=2)
-        remaining_hours = serializers.DecimalField(max_digits=12, decimal_places=2)
-        utilization_percentage = serializers.DecimalField(max_digits=10, decimal_places=2, allow_null=True)
-        is_overloaded = serializers.BooleanField()
-        overloaded_members_count = serializers.IntegerField()
-        active_tasks_count = serializers.IntegerField()
-        members = WorkspaceMemberWorkloadOutputSerializer(many=True)
+class WorkspaceTeamWorkloadApi(OrganizationBaseApi):
+    OutputSerializer = WorkspaceTeamWorkloadOutputSerializer
 
     def get(self, request, workspace_id, *args, **kwargs):
-        membership = WorkspaceSelector.get_membership(workspace_id=workspace_id, user=request.user)
-
-        if membership is None:
-            raise NotFound("Workspace not found.")
+        membership = OrganizationBaseApi.get_membership(workspace_id=workspace_id, user=request.user)
 
         serializer = WorkspaceCapacityQuerySerializer(data=request.query_params)
         serializer.is_valid(raise_exception=True)
@@ -587,14 +439,11 @@ class WorkspaceTeamWorkloadApi(PrivateApi):
         return Response(self.OutputSerializer(result).data, status=status.HTTP_200_OK)
 
 
-class WorkspaceMemberWorkloadApi(PrivateApi):
+class WorkspaceMemberWorkloadApi(OrganizationBaseApi):
     OutputSerializer = WorkspaceMemberWorkloadOutputSerializer
 
     def get(self, request, workspace_id, member_id, *args, **kwargs):
-        membership = WorkspaceSelector.get_membership(workspace_id=workspace_id, user=request.user)
-
-        if membership is None:
-            raise NotFound("Workspace not found.")
+        membership = OrganizationBaseApi.get_membership(workspace_id=workspace_id, user=request.user)
 
         serializer = WorkspaceCapacityQuerySerializer(data=request.query_params)
         serializer.is_valid(raise_exception=True)
@@ -616,154 +465,10 @@ class WorkspaceMemberWorkloadApi(PrivateApi):
         return Response(self.OutputSerializer(result).data, status=status.HTTP_200_OK)
 
 
-class WorkspaceWorkloadFilterSerializer(serializers.Serializer):
-    start_date = serializers.DateField(required=False)
-    end_date = serializers.DateField(required=False)
-    member_id = serializers.UUIDField(required=False)
-    campaign_id = serializers.UUIDField(required=False)
-    skill = serializers.CharField(required=False, max_length=100)
-    status = serializers.ChoiceField(choices=WorkloadStatus.choices, required=False)
-
-    def to_internal_value(self, data):
-        unknown_fields = set(data) - set(self.fields)
-
-        if unknown_fields:
-            raise serializers.ValidationError({
-                field: "Unknown filter." for field in sorted(unknown_fields)
-            })
-
-        return super().to_internal_value(data)
-
-    def validate(self, attrs):
-        start_date = attrs.get("start_date")
-        end_date = attrs.get("end_date")
-
-        if start_date is not None and end_date is not None and start_date > end_date:
-            raise serializers.ValidationError({
-                "end_date": "End date must not precede start date.",
-            })
-
-        return attrs
-
-
-class IndividualWorkloadFilterSerializer(serializers.Serializer):
-    start_date = serializers.DateField(required=False)
-    end_date = serializers.DateField(required=False)
-    campaign_id = serializers.UUIDField(required=False)
-
-    def to_internal_value(self, data):
-        unknown_fields = set(data) - set(self.fields)
-
-        if unknown_fields:
-            raise serializers.ValidationError({
-                field: "Unknown filter." for field in sorted(unknown_fields)
-            })
-
-        return super().to_internal_value(data)
-
-
-    def validate(self, attrs):
-        start_date, end_date = attrs.get("start_date"), attrs.get("end_date")
-        if start_date is not None and end_date is not None and start_date > end_date:
-            raise serializers.ValidationError({"end_date": "End date must not precede start date."})
-        return attrs
-
-
-class WorkloadMetricsSerializer(serializers.Serializer):
-    capacity_hours = serializers.DecimalField(max_digits=14, decimal_places=2)
-    workload_hours = serializers.DecimalField(max_digits=14, decimal_places=2)
-    remaining_capacity_hours = serializers.DecimalField(max_digits=14, decimal_places=2)
-    overload_hours = serializers.DecimalField(max_digits=14, decimal_places=2)
-    utilization_percentage = serializers.DecimalField(
-        max_digits=18, decimal_places=2, allow_null=True,
-    )
-
-
-class WorkloadStatusMetricsSerializer(WorkloadMetricsSerializer):
-    status = serializers.ChoiceField(choices=WorkloadStatus.choices)
-
-
-class DailyWorkloadSerializer(WorkloadStatusMetricsSerializer):
-    date = serializers.DateField()
-    is_working_day = serializers.BooleanField()
-    is_absent = serializers.BooleanField()
-    task_ids = serializers.ListField(child=serializers.UUIDField())
-
-
-class WeeklyWorkloadSerializer(WorkloadStatusMetricsSerializer):
-    week_start = serializers.DateField()
-    week_end = serializers.DateField()
-
-
-class CampaignWorkloadSerializer(serializers.Serializer):
-    campaign_id = serializers.UUIDField()
-    workload_hours = serializers.DecimalField(max_digits=14, decimal_places=2)
-
-
-class WorkloadConflictSerializer(serializers.Serializer):
-    task_ids = serializers.ListField(child=serializers.UUIDField())
-    campaign_ids = serializers.ListField(child=serializers.UUIDField())
-    overlap_start = serializers.DateTimeField()
-    overlap_end = serializers.DateTimeField()
-    overlap_hours = serializers.DecimalField(max_digits=14, decimal_places=2)
-
-
-class MemberWorkloadSerializer(WorkloadStatusMetricsSerializer):
-    member_id = serializers.UUIDField()
-    name = serializers.CharField(allow_blank=True)
-    email = serializers.EmailField()
-    skills = serializers.ListField(child=serializers.CharField())
-    scheduled_tasks_count = serializers.IntegerField()
-    unscheduled_tasks_count = serializers.IntegerField()
-    unscheduled_task_ids = serializers.ListField(child=serializers.UUIDField())
-    overloaded_days_count = serializers.IntegerField()
-    conflicts_count = serializers.IntegerField()
-    conflicts = WorkloadConflictSerializer(many=True)
-    daily_breakdown = DailyWorkloadSerializer(many=True)
-    weekly_breakdown = WeeklyWorkloadSerializer(many=True)
-    campaign_breakdown = CampaignWorkloadSerializer(many=True)
-
-
-class WorkspaceWorkloadSummarySerializer(WorkloadMetricsSerializer):
-    total_members = serializers.IntegerField()
-    available_members = serializers.IntegerField()
-    balanced_members = serializers.IntegerField()
-    fully_booked_members = serializers.IntegerField()
-    overloaded_members = serializers.IntegerField()
-    unavailable_members = serializers.IntegerField()
-    conflicts_count = serializers.IntegerField()
-    overloaded_days_count = serializers.IntegerField()
-
-
-class WorkspaceWorkloadTaskSummarySerializer(serializers.Serializer):
-    unassigned_tasks_count = serializers.IntegerField()
-    unscheduled_tasks_count = serializers.IntegerField()
-    unassigned_task_ids = serializers.ListField(child=serializers.UUIDField())
-    unscheduled_task_ids = serializers.ListField(child=serializers.UUIDField())
-
-
-class WorkspaceWorkloadOutputSerializer(serializers.Serializer):
-    workspace_id = serializers.UUIDField()
-    start_date = serializers.DateField()
-    end_date = serializers.DateField()
-    timezone = serializers.CharField()
-    summary = WorkspaceWorkloadSummarySerializer()
-    members = MemberWorkloadSerializer(many=True)
-    workspace_task_summary = WorkspaceWorkloadTaskSummarySerializer()
-
-
-class IndividualWorkloadOutputSerializer(serializers.Serializer):
-    workspace_id = serializers.UUIDField()
-    start_date = serializers.DateField()
-    end_date = serializers.DateField()
-    timezone = serializers.CharField()
-    member = MemberWorkloadSerializer()
-
-
-class WorkspaceWorkloadApi(PrivateApi):
+class WorkspaceWorkloadApi(OrganizationBaseApi):
 
     def get(self, request, workspace_id, *args, **kwargs):
-        filters = WorkspaceWorkloadFilterSerializer(data=request.query_params.dict())
+        filters = WorkspaceWorkloadFilterSerializer(data=request.query_params)
         filters.is_valid(raise_exception=True)
 
         result = WorkspaceWorkloadService.get_workload(workspace_id=workspace_id, user=request.user, filters=filters.validated_data,)
@@ -771,10 +476,10 @@ class WorkspaceWorkloadApi(PrivateApi):
         return Response(WorkspaceWorkloadOutputSerializer(instance=result).data, status=status.HTTP_200_OK,)
 
 
-class IndividualWorkloadApi(PrivateApi):
+class IndividualWorkloadApi(OrganizationBaseApi):
 
     def get(self, request, workspace_id, member_id, *args, **kwargs):
-        filters = IndividualWorkloadFilterSerializer(data=request.query_params.dict())
+        filters = IndividualWorkloadFilterSerializer(data=request.query_params)
         filters.is_valid(raise_exception=True)
 
         result = WorkspaceWorkloadService.get_individual_workload(

@@ -24,20 +24,19 @@ from campaignflow.content.serializers import (
     PostingPlanDuplicateSerializer, PostingPlanRowSerializer,
     PostingPlanFilterSerializer, PostingPlanPreferenceSerializer,
     PostingPlanUpdateSerializer, PostingPlanBulkCreateSerializer,
-    PostingPlanBulkUpdateSerializer, CalendarUUIDListField,
-    CalendarStatusListField,
+    PostingPlanBulkUpdateSerializer, CalendarListField,
 )
 
 
 def validate_query_params(*, request, serializer_class):
-    serializer = serializer_class()
     data = {}
+    serializer = serializer_class(data=data)
     errors = {}
 
     for field_name, values in request.query_params.lists():
         field = serializer.fields.get(field_name)
 
-        if isinstance(field, (CalendarUUIDListField, CalendarStatusListField)):
+        if isinstance(field, CalendarListField):
             data[field_name] = values
 
         elif len(values) > 1:
@@ -49,7 +48,6 @@ def validate_query_params(*, request, serializer_class):
     if errors:
         raise ValidationError(errors)
 
-    serializer = serializer_class(data=data)
     serializer.is_valid(raise_exception=True)
 
     return serializer.validated_data
@@ -63,43 +61,34 @@ def get_content_context(*, membership, grouping=PostingPlanGrouping.NONE):
     }
 
 
+def paginate_content(*, request, view, queryset, serializer_class, pagination_class=ContentPagination, context=None):
+    paginator = pagination_class()
+    page = paginator.paginate_queryset(queryset, request, view=view)
+    output = serializer_class(page, many=True, context=context or {})
+    return paginator.get_paginated_response(output.data)
+
+
 class ContentListApi(PrivateApi):
 
     def get(self, request, workspace_id, *args, **kwargs):
+        return self.get_content_list(request=request, workspace_id=workspace_id)
+
+    def get_content_list(self, *, request, workspace_id, campaign_id=None):
         filters = validate_query_params(
             request=request, serializer_class=ContentListFilterSerializer,
         )
 
         queryset = ContentService.get_list(
-            workspace_id=workspace_id, user=request.user, filters=filters,
+            workspace_id=workspace_id, user=request.user, filters=filters, campaign_id=campaign_id,
         )
 
-        paginator = ContentPagination()
-        page = paginator.paginate_queryset(queryset, request, view=self)
-
-        output = ContentOutputSerializer(page, many=True)
-
-        return paginator.get_paginated_response(output.data)
+        return paginate_content(request=request, view=self, queryset=queryset, serializer_class=ContentOutputSerializer)
 
 
-class CampaignContentApi(PrivateApi):
+class CampaignContentApi(ContentListApi):
 
     def get(self, request, workspace_id, campaign_id, *args, **kwargs):
-        filters = validate_query_params(
-            request=request, serializer_class=ContentListFilterSerializer,
-        )
-
-        queryset = ContentService.get_list(
-            workspace_id=workspace_id, campaign_id=campaign_id,
-            user=request.user, filters=filters,
-        )
-
-        paginator = ContentPagination()
-        page = paginator.paginate_queryset(queryset, request, view=self)
-
-        output = ContentOutputSerializer(page, many=True)
-
-        return paginator.get_paginated_response(output.data)
+        return self.get_content_list(request=request, workspace_id=workspace_id, campaign_id=campaign_id)
 
     def post(self, request, workspace_id, campaign_id, *args, **kwargs):
         serializer = ContentCreateSerializer(data=request.data)
@@ -169,12 +158,7 @@ class ContentStatusHistoryApi(PrivateApi):
             user=request.user,
         )
 
-        paginator = ContentPagination()
-        page = paginator.paginate_queryset(queryset, request, view=self)
-
-        output = ContentStatusHistoryOutputSerializer(page, many=True)
-
-        return paginator.get_paginated_response(output.data)
+        return paginate_content(request=request, view=self, queryset=queryset, serializer_class=ContentStatusHistoryOutputSerializer)
 
 
 class ContentDuplicateApi(PrivateApi):
@@ -317,15 +301,10 @@ class ContentCalendarUnscheduledApi(PrivateApi):
             workspace_id=workspace_id, user=request.user, filters=filters,
         )
 
-        paginator = ContentPagination()
-        page = paginator.paginate_queryset(queryset, request, view=self)
-
-        output = CalendarEventSerializer(
-            page, many=True,
+        return paginate_content(
+            request=request, view=self, queryset=queryset, serializer_class=CalendarEventSerializer,
             context=get_content_context(membership=membership),
         )
-
-        return paginator.get_paginated_response(output.data)
 
 
 class ContentCalendarConflictsApi(PrivateApi):
