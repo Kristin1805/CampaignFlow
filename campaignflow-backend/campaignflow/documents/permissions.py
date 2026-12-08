@@ -485,6 +485,7 @@ class DocumentPermission(WorkspaceDocumentPermission):
 
         return {
             "can_view": can_view,
+            **DocumentVersionPermission.get_actions(membership=membership, document=document),
             "can_edit": can_edit,
             "can_edit_content": can_edit_content,
             "can_edit_structure": can_edit_content,
@@ -754,4 +755,82 @@ class DocumentTablePermission:
             "can_search": can_view,
             "can_view_aggregations": can_view,
             "can_manage_preferences": can_view,
+        }
+
+class DocumentVersionPermission(WorkspaceDocumentPermission):
+    """Workspace-scoped authorization for immutable document history."""
+
+    @staticmethod
+    def belongs_to_document(*, document, version):
+        return version.document_id == document.id
+
+    @classmethod
+    def require_version_scope(cls, *, document, version):
+        if not cls.belongs_to_document(document=document, version=version):
+            raise NotFound("Document version not found.")
+
+    @classmethod
+    def can_view(cls, *, membership, document, version=None):
+        return (DocumentPermission.can_view(membership=membership, document=document)
+                and not document.campaign.is_archived
+                and (version is None or cls.belongs_to_document(document=document, version=version)))
+
+    @classmethod
+    def require_view(cls, *, membership, document, version=None):
+        DocumentPermission.require_view(membership=membership, document=document)
+        if document.campaign.is_archived:
+            raise NotFound("Document not found.")
+        if version is not None:
+            cls.require_version_scope(document=document, version=version)
+
+    @classmethod
+    def can_compare(cls, *, membership, document, source_version=None, target_version=None):
+        return (cls.can_view(membership=membership, document=document, version=source_version)
+                and cls.can_view(membership=membership, document=document, version=target_version))
+
+    @classmethod
+    def require_compare(cls, *, membership, document, source_version=None, target_version=None):
+        cls.require_view(membership=membership, document=document, version=source_version)
+        cls.require_view(membership=membership, document=document, version=target_version)
+
+    @classmethod
+    def can_checkpoint(cls, *, membership, document):
+        return cls.can_view(membership=membership, document=document) and DocumentPermission.can_edit(membership=membership, document=document)
+
+    @classmethod
+    def require_checkpoint(cls, *, membership, document):
+        cls.require_view(membership=membership, document=document)
+        if not cls.can_checkpoint(membership=membership, document=document):
+            raise PermissionDenied("You cannot create a document checkpoint.")
+
+    @classmethod
+    def can_restore(cls, *, membership, document, version=None):
+        return (cls.can_view(membership=membership, document=document, version=version)
+                and cls.is_management(membership=membership)
+                and DocumentPermission.can_edit(membership=membership, document=document))
+
+    @classmethod
+    def require_restore(cls, *, membership, document, version=None):
+        cls.require_view(membership=membership, document=document, version=version)
+        if not cls.can_restore(membership=membership, document=document, version=version):
+            raise PermissionDenied("You cannot restore this document version.")
+
+    @classmethod
+    def can_restore_preview(cls, *, membership, document, version=None):
+        return cls.can_restore(membership=membership, document=document, version=version)
+
+    @classmethod
+    def require_restore_preview(cls, *, membership, document, version=None):
+        cls.require_restore(membership=membership, document=document, version=version)
+
+    @classmethod
+    def get_actions(cls, *, membership, document):
+        can_view = cls.can_view(membership=membership, document=document)
+        can_restore = cls.can_restore(membership=membership, document=document)
+        return {
+            "can_view_versions": can_view,
+            "can_compare_versions": can_view,
+            "can_create_checkpoint": cls.can_checkpoint(membership=membership, document=document),
+            "can_preview_restore_version": can_restore,
+            "can_restore_version": can_restore,
         }

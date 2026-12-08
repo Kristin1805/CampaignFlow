@@ -4,6 +4,8 @@ import subprocess
 import time
 import uuid
 from collections import defaultdict
+from functools import lru_cache
+from pathlib import Path
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -17,22 +19,18 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import (
-    APIException,
     NotFound,
-    PermissionDenied,
     ValidationError,
 )
 
 from campaignflow.campaigns.models import Campaign
-from campaignflow.organization.models import WorkspaceMember
 from campaignflow.optimizer.models import OptimizationRun
-from campaignflow.tasks.models import Task, TaskActivityType
+from campaignflow.tasks.models import TaskActivityType
 from campaignflow.tasks.services import TaskActivityService
 from campaignflow.optimizer.selectors import OptimizerSelector
-from campaignflow.tasks.enums import TaskPriority, TaskStatus
+from campaignflow.tasks.enums import TaskPriority
 from campaignflow.tasks.selectors import TaskWorkloadSelector
 
-logger = logging.getLogger(__name__)
 
 
 from campaignflow.optimizer.exceptions import (OptimizationConflict, OptimizerTimeout, OptimizerInternalError, OptimizerInvalidInput, OptimizerInfeasible, OptimizerDependencyCycle)
@@ -41,6 +39,17 @@ from campaignflow.optimizer.constants import MAX_APPLY_EDITS
 from campaignflow.optimizer.risk import CampaignRiskAnalyzer
 from campaignflow.tasks.selectors import CampaignScheduleSelector
 from campaignflow.tasks.services import CampaignRevisionService
+
+logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=8)
+def _get_schema_validator(path, modified_ns, size):
+    with open(path, encoding="utf-8") as schema_file:
+        schema = json.load(schema_file)
+    Draft202012Validator.check_schema(schema)
+    return Draft202012Validator(schema, format_checker=FormatChecker())
+
 
 class OptimizerService:
     PRIORITIES = {
@@ -57,17 +66,15 @@ class OptimizerService:
     @staticmethod
     def validate_schema(payload, schema_path, *, input_schema=False):
         try:
-            with open(schema_path, encoding="utf-8") as schema_file:
-                schema = json.load(schema_file)
-            Draft202012Validator.check_schema(schema)
-            validator = Draft202012Validator(schema, format_checker=FormatChecker())
-            errors = sorted(validator.iter_errors(payload), key=lambda error: str(error.path))
+            path = Path(schema_path).resolve()
+            stat = path.stat()
+            validator = _get_schema_validator(str(path), stat.st_mtime_ns, stat.st_size)
+            error = min(validator.iter_errors(payload), key=lambda error: str(error.path), default=None)
         except (OSError, json.JSONDecodeError, SchemaError) as exc:
             logger.exception("Could not load optimizer schema: %s", schema_path)
             raise OptimizerInternalError("Optimizer JSON schema is unavailable or invalid.") from exc
-        if errors:
-            error = errors[0]
-            logger.error("Optimizer schema validation failed at %s: %s", error.json_path, error.message)
+        if error is not None:
+            logger.error("Optimizer schema validation failed at %s", error.json_path)
             raise OptimizerInternalError({
                 "code": "invalid_optimizer_input" if input_schema else "invalid_optimizer_output",
                 "message": "Optimizer JSON schema validation failed.",
@@ -99,7 +106,7 @@ class OptimizerService:
         tasks = OptimizerSelector.get_tasks(campaign=campaign)
         dependencies = OptimizerSelector.get_dependencies(campaign=campaign, task_ids={task.id for task in tasks})
         grouped = cls.get_dependencies_by_task(dependencies)
-        members = OptimizerSelector.get_members(workspace=workspace)
+        members = OptimizerSelector.get_members(workspace=workspace, start_date=local_now.date(), end_date=deadline.date())
         with timezone.override(workspace_timezone):
             busy_hours = TaskWorkloadSelector.get_optimizer_busy_hours(
                 workspace=workspace, campaign=campaign, start_date=local_now.date(),
@@ -181,7 +188,7 @@ class OptimizerService:
         if result.returncode == 2:
             raise OptimizerDependencyCycle(cycle=error["details"].get("cycle", []), message=error["message"])
         if result.returncode == 3:
-            logger.error("Optimization engine rejected Django input: %s", error)
+            logger.error("Optimization engine rejected Django input: %s", error["code"])
             raise OptimizerInvalidInput(error)
         if result.returncode == 4:
             raise OptimizerInfeasible(error)
@@ -246,7 +253,12 @@ class OptimizerService:
         for item in output["schedule"]:
             if item["assignee_id"] is not None and item["assignee_id"] not in member_ids:
                 raise OptimizerInternalError("Schedule contains an unknown assignee.")
-            if parse_datetime(item["start"]) > parse_datetime(item["end"]):
+            try:
+                start = OptimizationApplyService.parse_datetime_value(field="start", value=item["start"])
+                end = OptimizationApplyService.parse_datetime_value(field="end", value=item["end"])
+            except ValidationError as exc:
+                raise OptimizerInternalError("Schedule contains an invalid datetime.") from exc
+            if start is None or end is None or start > end:
                 raise OptimizerInternalError("Schedule contains an invalid date range.")
         deadline_ids = [item["task_id"] for item in output["must_finish_by"]]
         if len(deadline_ids) != len(set(deadline_ids)) or not set(deadline_ids).issubset(task_ids):
@@ -320,7 +332,10 @@ class OptimizationApplyService:
                 field: "Expected an ISO 8601 datetime string."
             })
 
-        parsed = parse_datetime(value)
+        try:
+            parsed = parse_datetime(value)
+        except (ValueError, OverflowError) as exc:
+            raise ValidationError({field: "Invalid ISO 8601 datetime."}) from exc
 
         if parsed is None or timezone.is_naive(parsed):
             raise ValidationError({
@@ -356,7 +371,7 @@ class OptimizationApplyService:
                 field: "Maximum 2 decimal places are allowed."
             })
 
-        if abs(result) >= Decimal("100000000") or len(result.as_tuple().digits) > 10:
+        if result.copy_abs() >= Decimal("100000000") or len(result.as_tuple().digits) > 10:
             raise ValidationError({
                 field: "Maximum 10 digits are allowed."
             })
@@ -573,18 +588,10 @@ class OptimizationApplyService:
         for task_id, data in validated_edits.items():
             validated_plan[task_id].update(data)
 
-        tasks = {
-            str(task.id): task
-            for task in Task.objects.select_for_update().filter(
-                campaign=campaign,
-                id__in=validated_plan.keys(),
-            ).order_by("id")
-        }
+        tasks = OptimizerSelector.get_locked_tasks(campaign=campaign, task_ids=validated_plan.keys())
 
         if "schedule" in optimization_run.output_json:
-            active_ids = {str(pk) for pk in Task.objects.filter(campaign=campaign).exclude(
-                status__in=[TaskStatus.COMPLETED, TaskStatus.CANCELLED]
-            ).values_list("id", flat=True)}
+            active_ids = OptimizerSelector.get_active_task_ids(campaign=campaign)
             if active_ids != set(validated_plan):
                 raise OptimizationConflict("Task set changed since preview.")
 
@@ -599,14 +606,7 @@ class OptimizationApplyService:
             if data.get("assignee_id") is not None
         }
 
-        members = {
-            str(member.id): member
-            for member in WorkspaceMember.objects.filter(
-                workspace_id=campaign.workspace_id,
-                id__in=member_ids,
-                user__is_active=True,
-            ).exclude(role=WorkspaceMember.Role.GUEST)
-        }
+        members = OptimizerSelector.get_members_by_ids(workspace=campaign.workspace, member_ids=member_ids)
 
         if member_ids != set(members):
             raise ValidationError({
@@ -808,15 +808,14 @@ class CampaignScheduleService:
             )
         )
 
-        dependencies = list(
-            CampaignScheduleSelector.get_dependencies(
-                campaign=campaign,
-            )
-        )
+        dependencies = CampaignScheduleSelector.get_dependencies(campaign=campaign)
 
         task_ids = {
             task.id for task in tasks
         }
+
+        if hasattr(dependencies, "filter"):
+            dependencies = dependencies.filter(task_id__in=task_ids, depends_on_task_id__in=task_ids)
 
         visible_dependencies = [
             dependency
@@ -827,39 +826,25 @@ class CampaignScheduleService:
             )
         ]
 
-        scheduled_tasks = [
-            task
-            for task in tasks
-            if cls.is_task_scheduled(task=task)
-        ]
+        scheduled_count = 0
+        critical_count = 0
+        unscheduled_ids = []
+        schedule_start = None
+        schedule_end = None
 
-        unscheduled_tasks = [
-            task
-            for task in tasks
-            if not cls.is_task_scheduled(task=task)
-        ]
+        for task in tasks:
+            if task.is_critical:
+                critical_count += 1
+            if not cls.is_task_scheduled(task=task):
+                unscheduled_ids.append(task.id)
+                continue
+            scheduled_count += 1
+            if schedule_start is None or task.planned_start < schedule_start:
+                schedule_start = task.planned_start
+            if schedule_end is None or task.planned_end > schedule_end:
+                schedule_end = task.planned_end
 
-        critical_tasks = [
-            task
-            for task in tasks
-            if task.is_critical
-        ]
-
-        optimization_run = (
-            OptimizerSelector.get_latest_applied_run(
-                campaign=campaign,
-            )
-        )
-
-        start_dates = [
-            task.planned_start
-            for task in scheduled_tasks
-        ]
-
-        end_dates = [
-            task.planned_end
-            for task in scheduled_tasks
-        ]
+        optimization_run = OptimizerSelector.get_latest_applied_run(campaign=campaign, include_payload=False)
 
         return {
             "campaign_id": campaign.id,
@@ -874,31 +859,20 @@ class CampaignScheduleService:
                 campaign=campaign,
                 optimization_run=optimization_run,
             ),
-            "schedule_start": (
-                min(start_dates)
-                if start_dates
-                else None
-            ),
-            "schedule_end": (
-                max(end_dates)
-                if end_dates
-                else None
-            ),
+            "schedule_start": schedule_start,
+            "schedule_end": schedule_end,
             "summary": {
                 "total_tasks": len(tasks),
-                "scheduled_tasks": len(scheduled_tasks),
-                "unscheduled_tasks": len(unscheduled_tasks),
-                "critical_tasks": len(critical_tasks),
+                "scheduled_tasks": scheduled_count,
+                "unscheduled_tasks": len(unscheduled_ids),
+                "critical_tasks": critical_count,
                 "total_dependencies": len(
                     visible_dependencies
                 ),
             },
             "tasks": tasks,
             "dependencies": visible_dependencies,
-            "unscheduled_task_ids": [
-                task.id
-                for task in unscheduled_tasks
-            ],
+            "unscheduled_task_ids": unscheduled_ids,
         }
 
     @classmethod

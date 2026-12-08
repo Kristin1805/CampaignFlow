@@ -1,144 +1,126 @@
-from rest_framework import serializers, status
-from rest_framework.pagination import PageNumberPagination
-from rest_framework.exceptions import NotFound
+from rest_framework import status
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.response import Response
 
 from campaignflow.core.apis import PrivateApi
-from campaignflow.campaigns.models import Campaign
 from campaignflow.campaigns.selectors import CampaignSelector
 from campaignflow.campaigns.services import CampaignService
 from campaignflow.campaigns.permissions import CampaignPermission
+from campaignflow.campaigns.pagination import CampaignPagination
+from campaignflow.campaigns.serializers import (
+    CampaignOutputSerializer, CampaignCreateInputSerializer,
+    CampaignUpdateInputSerializer, CampaignListQuerySerializer,
+    CampaignStatusInputSerializer,
+)
 
 
-class CampaignOutputSerializer(serializers.Serializer):
-    id = serializers.UUIDField()
-    workspace_id = serializers.UUIDField()
-    client_id = serializers.UUIDField(allow_null=True)
-    name = serializers.CharField()
-    description = serializers.CharField()
-    goal = serializers.CharField()
-    status = serializers.CharField()
-    starts_on = serializers.DateField(allow_null=True)
-    ends_on = serializers.DateField(allow_null=True)
-    launch_at = serializers.DateTimeField(allow_null=True)
-    budget_total = serializers.DecimalField(max_digits=12, decimal_places=2, allow_null=True)
-    created_by_id = serializers.UUIDField()
-    is_archived = serializers.BooleanField()
-    archived_at = serializers.DateTimeField(allow_null=True)
-    created_at = serializers.DateTimeField()
-    updated_at = serializers.DateTimeField()
+class CampaignBaseApi(PrivateApi):
+    @staticmethod
+    def get_membership(*, request, workspace_id):
+        return CampaignPermission.get_membership(workspace_id=workspace_id, user=request.user)
 
-
-class CampaignInputSerializer(serializers.Serializer):
-    client_id = serializers.UUIDField(required=False, allow_null=True)
-    name = serializers.CharField(max_length=255, required=False, allow_blank=False)
-    description = serializers.CharField(required=False, allow_blank=True)
-    goal = serializers.CharField(required=False, allow_blank=True)
-    starts_on = serializers.DateField(required=False, allow_null=True)
-    ends_on = serializers.DateField(required=False, allow_null=True)
-    launch_at = serializers.DateTimeField(required=False, allow_null=True)
-    budget_total = serializers.DecimalField(
-        max_digits=12,
-        decimal_places=2,
-        min_value=0,
-        required=False,
-        allow_null=True,
-    )
-
-
-class CampaignListQuerySerializer(serializers.Serializer):
-    client_id = serializers.UUIDField(required=False)
-    status = serializers.ChoiceField(choices=Campaign.Status.choices, required=False)
-    search = serializers.CharField(required=False, allow_blank=True)
-    ordering = serializers.ChoiceField(
-        choices=list(CampaignSelector.ORDERING_FIELDS),
-        required=False,
-        default="-created_at",
-    )
-
-
-class CampaignStatusInputSerializer(serializers.Serializer):
-    status = serializers.ChoiceField(choices=Campaign.Status.choices)
-
-
-class CampaignPagination(PageNumberPagination):
-    page_size = 20
-    page_size_query_param = "page_size"
-    max_page_size = 100
-
-
-class CampaignListCreateApi(PrivateApi):
-    def get(self, request, workspace_id, *args, **kwargs):
-        membership = CampaignPermission.get_membership(workspace_id=workspace_id, user=request.user,)
-
-        serializer = CampaignListQuerySerializer(data=request.query_params)
-        serializer.is_valid(raise_exception=True)
-
-        queryset = CampaignSelector.get_workspace_campaigns(workspace=membership.workspace, **serializer.validated_data,)
-
-        paginator = CampaignPagination()
-        page = paginator.paginate_queryset(queryset, request, view=self)
-
-        return paginator.get_paginated_response(CampaignOutputSerializer(page, many=True).data)
-
-    def post(self, request, workspace_id, *args, **kwargs):
-        membership = CampaignPermission.get_membership(workspace_id=workspace_id, user=request.user,)
+    @classmethod
+    def get_management_membership(cls, *, request, workspace_id):
+        membership = cls.get_membership(request=request, workspace_id=workspace_id)
         CampaignPermission.require_management(membership=membership)
+        return membership
 
-        serializer = CampaignInputSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
+    @classmethod
+    def get_admin_membership(cls, *, request, workspace_id):
+        membership = cls.get_membership(request=request, workspace_id=workspace_id)
+        CampaignPermission.require_admin(membership=membership)
+        return membership
 
-        data = serializer.validated_data
-
-        if not data.get("name"):
-            raise serializers.ValidationError({
-                "name": "This field is required."
-            })
-
-        campaign = CampaignService.create_campaign(workspace=membership.workspace, user=request.user, data=data,)
-
-        return Response(CampaignOutputSerializer(campaign).data, status=status.HTTP_201_CREATED,)
-
-
-class CampaignDetailApi(PrivateApi):
-    def get(self, request, workspace_id, campaign_id, *args, **kwargs):
-        membership = CampaignPermission.get_membership(workspace_id=workspace_id, user=request.user,)
-
-        campaign = CampaignSelector.get_by_id(workspace=membership.workspace, campaign_id=campaign_id,)
+    @staticmethod
+    def get_campaign(*, workspace, campaign_id):
+        campaign = CampaignSelector.get_by_id(workspace=workspace, campaign_id=campaign_id)
 
         if campaign is None:
             raise NotFound("Campaign not found.")
 
-        return Response(CampaignOutputSerializer(campaign).data)
+        return campaign
+
+    @staticmethod
+    def validate_input(*, request, serializer_class, partial=False):
+        serializer = serializer_class(data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+        return serializer.validated_data
+
+    @staticmethod
+    def validate_query(*, request, serializer_class):
+        data = {}
+
+        for key, values in request.query_params.lists():
+            if len(values) != 1:
+                raise ValidationError({key: "Duplicate query parameter."})
+
+            data[key] = values[0]
+
+        serializer = serializer_class(data=data)
+        serializer.is_valid(raise_exception=True)
+        return serializer.validated_data
+
+    @staticmethod
+    def serialize_campaign(campaign, *, response_status=status.HTTP_200_OK):
+        serializer = CampaignOutputSerializer(instance=campaign)
+        return Response(serializer.data, status=response_status)
+
+    def paginate_campaigns(self, *, request, queryset):
+        paginator = CampaignPagination()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        serializer = CampaignOutputSerializer(instance=page, many=True)
+        return paginator.get_paginated_response(serializer.data)
+
+
+class CampaignListCreateApi(CampaignBaseApi):
+    def get(self, request, workspace_id, *args, **kwargs):
+        membership = self.get_membership(request=request, workspace_id=workspace_id)
+
+        filters = dict(self.validate_query(request=request, serializer_class=CampaignListQuerySerializer))
+        filters.pop("page", None)
+        filters.pop("page_size", None)
+
+        queryset = CampaignSelector.get_workspace_campaigns(workspace=membership.workspace, **filters)
+
+        return self.paginate_campaigns(request=request, queryset=queryset)
+
+    def post(self, request, workspace_id, *args, **kwargs):
+        membership = self.get_management_membership(request=request, workspace_id=workspace_id)
+        data = self.validate_input(request=request, serializer_class=CampaignCreateInputSerializer)
+
+        campaign = CampaignService.create_campaign(workspace=membership.workspace, user=request.user, data=data)
+
+        return self.serialize_campaign(campaign, response_status=status.HTTP_201_CREATED)
+
+
+class CampaignDetailApi(CampaignBaseApi):
+    def get(self, request, workspace_id, campaign_id, *args, **kwargs):
+        membership = self.get_membership(request=request, workspace_id=workspace_id)
+        campaign = self.get_campaign(workspace=membership.workspace, campaign_id=campaign_id)
+
+        return self.serialize_campaign(campaign)
 
     def patch(self, request, workspace_id, campaign_id, *args, **kwargs):
-        membership = CampaignPermission.get_membership(workspace_id=workspace_id, user=request.user,)
-        CampaignPermission.require_management(membership=membership)
+        membership = self.get_management_membership(request=request, workspace_id=workspace_id)
+        data = self.validate_input(request=request, serializer_class=CampaignUpdateInputSerializer, partial=True)
 
-        serializer = CampaignInputSerializer(data=request.data, partial=True)
-        serializer.is_valid(raise_exception=True)
+        campaign = CampaignService.update_campaign(workspace=membership.workspace, campaign_id=campaign_id, data=data)
 
-        campaign = CampaignService.update_campaign(workspace=membership.workspace, campaign_id=campaign_id, data=serializer.validated_data,)
-
-        return Response(CampaignOutputSerializer(campaign).data)
+        return self.serialize_campaign(campaign)
 
     def delete(self, request, workspace_id, campaign_id, *args, **kwargs):
-        membership = CampaignPermission.get_membership(workspace_id=workspace_id, user=request.user,)
-        CampaignPermission.require_admin(membership=membership)
+        membership = self.get_admin_membership(request=request, workspace_id=workspace_id)
 
-        CampaignService.archive_campaign(workspace=membership.workspace, campaign_id=campaign_id,)
+        CampaignService.archive_campaign(workspace=membership.workspace, campaign_id=campaign_id)
 
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-class CampaignStatusApi(PrivateApi):
+class CampaignStatusApi(CampaignBaseApi):
     def patch(self, request, workspace_id, campaign_id, *args, **kwargs):
-        membership = CampaignPermission.get_membership(workspace_id=workspace_id, user=request.user,)
-        CampaignPermission.require_management(membership=membership)
+        membership = self.get_management_membership(request=request, workspace_id=workspace_id)
+        data = self.validate_input(request=request, serializer_class=CampaignStatusInputSerializer)
 
-        serializer = CampaignStatusInputSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
+        campaign = CampaignService.change_status(workspace=membership.workspace, campaign_id=campaign_id, new_status=data["status"])
 
-        campaign = CampaignService.change_status(workspace=membership.workspace, campaign_id=campaign_id,new_status=serializer.validated_data["status"],)
-
-        return Response(CampaignOutputSerializer(campaign).data)
+        return self.serialize_campaign(campaign)

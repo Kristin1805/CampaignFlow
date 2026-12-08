@@ -1,7 +1,7 @@
 from collections import defaultdict
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from itertools import combinations
+from heapq import heappop, heappush
 
 from campaignflow.organization.enums import WorkloadStatus
 
@@ -23,6 +23,8 @@ class WorkloadCalculator:
 
         while current_date <= end_date:
             yield current_date
+            if current_date == end_date:
+                break
             current_date += timedelta(days=1)
 
     @staticmethod
@@ -48,7 +50,9 @@ class WorkloadCalculator:
         return (
             task.planned_start is not None
             and task.planned_end is not None
-            and task.planned_start < task.planned_end
+            and task.planned_start.utcoffset() is not None
+            and task.planned_end.utcoffset() is not None
+            and task.planned_start.astimezone(timezone.utc) < task.planned_end.astimezone(timezone.utc)
         )
 
     @classmethod
@@ -92,8 +96,8 @@ class WorkloadCalculator:
 
     @staticmethod
     def get_overlap_hours(start, end, window_start, window_end):
-        overlap_start = max(start, window_start)
-        overlap_end = min(end, window_end)
+        overlap_start = max(start.astimezone(timezone.utc), window_start.astimezone(timezone.utc))
+        overlap_end = min(end.astimezone(timezone.utc), window_end.astimezone(timezone.utc))
 
         if overlap_start >= overlap_end:
             return Decimal("0")
@@ -114,7 +118,15 @@ class WorkloadCalculator:
         planned_start = task.planned_start.astimezone(tz)
         planned_end = task.planned_end.astimezone(tz)
 
+        if planned_end.date() < start_date or planned_start.date() > end_date:
+            return {}
+
+        if planned_end.date() == datetime.max.date():
+            raise ValueError("Task schedule exceeds supported date range.")
+
         weights = {}
+        total_weight = cls.ZERO
+        working_days = frozenset(working_days)
         hours_per_day = Decimal(str(hours_per_day))
 
         for day in cls.get_dates(planned_start.date(), planned_end.date()):
@@ -129,10 +141,12 @@ class WorkloadCalculator:
             )
 
             if overlap > cls.ZERO:
-                weights[day] = overlap
+                total_weight += overlap
+                if start_date <= day <= end_date:
+                    weights[day] = overlap
 
         # Preserve workload for assignments outside normal working hours.
-        if not weights:
+        if total_weight <= cls.ZERO:
             for day in cls.get_dates(planned_start.date(), planned_end.date()):
                 window_start = datetime.combine(day, time.min, tzinfo=tz)
                 window_end = datetime.combine(day + timedelta(days=1), time.min, tzinfo=tz)
@@ -142,9 +156,9 @@ class WorkloadCalculator:
                 )
 
                 if overlap > cls.ZERO:
-                    weights[day] = overlap
-
-        total_weight = sum(weights.values(), cls.ZERO)
+                    total_weight += overlap
+                    if start_date <= day <= end_date:
+                        weights[day] = overlap
 
         if total_weight <= cls.ZERO:
             return {}
@@ -157,30 +171,44 @@ class WorkloadCalculator:
 
     @classmethod
     def get_conflicts(cls, *, tasks, start_date, end_date, tz):
-        period_start = datetime.combine(start_date, time.min, tzinfo=tz)
-        period_end = datetime.combine(end_date + timedelta(days=1), time.min, tzinfo=tz)
+        period_start = datetime.combine(start_date, time.min, tzinfo=tz).astimezone(timezone.utc)
+        period_end = datetime.combine(end_date + timedelta(days=1), time.min, tzinfo=tz).astimezone(timezone.utc)
+        intervals = []
 
-        scheduled_tasks = [task for task in tasks if cls.is_scheduled(task)]
+        for index, task in enumerate(tasks):
+            if not cls.is_scheduled(task):
+                continue
+            start = max(task.planned_start.astimezone(timezone.utc), period_start)
+            end = min(task.planned_end.astimezone(timezone.utc), period_end)
+            if start < end:
+                intervals.append((start, end, index, task))
+
+        intervals.sort(key=lambda item: (item[0], item[2]))
+        active = {}
+        expiry = []
         conflicts = []
 
-        for first, second in combinations(scheduled_tasks, 2):
-            overlap_start = max(first.planned_start, second.planned_start, period_start)
-            overlap_end = min(first.planned_end, second.planned_end, period_end)
+        for start, end, index, task in intervals:
+            while expiry and expiry[0][0] <= start:
+                _, expired_index = heappop(expiry)
+                active.pop(expired_index, None)
 
-            if overlap_start >= overlap_end:
-                continue
+            for other_index, (other_end, other_task) in active.items():
+                overlap_end = min(end, other_end)
+                first, second = (other_task, task) if other_index < index else (task, other_task)
+                conflicts.append((min(index, other_index), max(index, other_index), {
+                    "task_ids": [first.id, second.id],
+                    "campaign_ids": sorted({first.campaign_id, second.campaign_id}, key=str),
+                    "overlap_start": start,
+                    "overlap_end": overlap_end,
+                    "overlap_hours": cls.round_hours(Decimal(str((overlap_end - start).total_seconds())) / Decimal("3600")),
+                }))
 
-            conflicts.append({
-                "task_ids": [first.id, second.id],
-                "campaign_ids": sorted({first.campaign_id, second.campaign_id}, key=str),
-                "overlap_start": overlap_start,
-                "overlap_end": overlap_end,
-                "overlap_hours": cls.round_hours(
-                    Decimal(str((overlap_end - overlap_start).total_seconds())) / Decimal("3600")
-                ),
-            })
+            active[index] = (end, task)
+            heappush(expiry, (end, index))
 
-        return conflicts
+        conflicts.sort(key=lambda item: (item[0], item[1]))
+        return [item[2] for item in conflicts]
 
     @classmethod
     def build_weekly_breakdown(cls, daily_breakdown):
@@ -206,7 +234,13 @@ class WorkloadCalculator:
     def calculate_member(cls, *, member_id, name, email, skills, tasks, working_days,
                          hours_per_day, absences, start_date, end_date, day_start, tz,
                          capacity_data=None):
-        tasks = list(tasks)
+        if start_date > end_date or end_date == datetime.max.date():
+            raise ValueError("Invalid workload date range.")
+
+        tasks = tasks if isinstance(tasks, (list, tuple)) else list(tasks)
+        working_days = frozenset(working_days)
+        absences = tuple(absences)
+        absent_days = {day for day in cls.get_dates(start_date, end_date) if cls.is_absent(day, absences)}
 
         daily_capacity = {}
         daily_workload = defaultdict(lambda: cls.ZERO)
@@ -248,7 +282,7 @@ class WorkloadCalculator:
             {
                 "date": day,
                 "is_working_day": day.weekday() in working_days,
-                "is_absent": cls.is_absent(day, absences),
+                "is_absent": day in absent_days,
                 "task_ids": sorted(daily_task_ids[day], key=str),
                 **cls.build_metrics(capacity=capacity, workload=daily_workload[day]),
             }

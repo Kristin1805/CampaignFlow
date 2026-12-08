@@ -115,12 +115,12 @@ class ContentService:
             })
 
     @staticmethod
-    def validate_references(*, workspace, campaign, data):
+    def validate_references(*, workspace, campaign, data, references=None):
         cleaned_data = dict(data)
         errors = {}
 
         if "platform_id" in cleaned_data:
-            platform = ContentPlatformSelector.get_by_id(
+            platform = references["platform_id"].get(cleaned_data["platform_id"]) if references is not None else ContentPlatformSelector.get_by_id(
                 workspace=workspace, platform_id=cleaned_data["platform_id"],
             )
 
@@ -128,7 +128,7 @@ class ContentService:
                 errors["platform_id"] = "Invalid workspace platform."
 
         if "content_format_id" in cleaned_data:
-            content_format = ContentFormatSelector.get_by_id(
+            content_format = references["content_format_id"].get(cleaned_data["content_format_id"]) if references is not None else ContentFormatSelector.get_by_id(
                 workspace=workspace, format_id=cleaned_data["content_format_id"],
             )
 
@@ -136,7 +136,7 @@ class ContentService:
                 errors["content_format_id"] = "Invalid workspace content format."
 
         if cleaned_data.get("assignee_id") is not None:
-            member = ContentSelector.get_assignable_member(
+            member = references["assignee_id"].get(cleaned_data["assignee_id"]) if references is not None else ContentSelector.get_assignable_member(
                 workspace=workspace, member_id=cleaned_data["assignee_id"],
             )
 
@@ -144,17 +144,32 @@ class ContentService:
                 errors["assignee_id"] = "Invalid content assignee."
 
         if cleaned_data.get("related_task_id") is not None:
-            task = ContentSelector.get_related_task(
+            task = references["related_task_id"].get(cleaned_data["related_task_id"]) if references is not None else ContentSelector.get_related_task(
                 campaign=campaign, task_id=cleaned_data["related_task_id"],
             )
 
-            if task is None:
+            if task is None or task.campaign_id != campaign.id:
                 errors["related_task_id"] = "Task does not belong to the selected campaign."
 
         if errors:
             raise ValidationError(errors)
 
         return cleaned_data
+
+    @staticmethod
+    def load_references(*, workspace, items):
+        ids = {field: set() for field in ("platform_id", "content_format_id", "assignee_id", "related_task_id")}
+        for data in items:
+            for field, values in ids.items():
+                if data.get(field) is not None:
+                    values.add(data[field])
+
+        return {
+            "platform_id": ContentPlatformSelector.get_by_ids(workspace=workspace, platform_ids=ids["platform_id"]),
+            "content_format_id": ContentFormatSelector.get_by_ids(workspace=workspace, format_ids=ids["content_format_id"]),
+            "assignee_id": ContentSelector.get_assignable_members_by_ids(workspace=workspace, member_ids=ids["assignee_id"]),
+            "related_task_id": ContentSelector.get_related_tasks_by_ids(workspace=workspace, task_ids=ids["related_task_id"]),
+        }
 
     @staticmethod
     def validate_publication_at(*, publication_at):
@@ -205,7 +220,7 @@ class ContentService:
         )
 
     @classmethod
-    def _create_content(cls, *, membership, campaign, user, data):
+    def _create_content(cls, *, membership, campaign, user, data, references=None):
         ContentPermission.require_management(membership=membership)
 
         if campaign.workspace_id != membership.workspace_id or campaign.is_archived:
@@ -233,7 +248,7 @@ class ContentService:
         cls.validate_publication_at(publication_at=data.get("publication_at"))
 
         data = cls.validate_references(
-            workspace=membership.workspace, campaign=campaign, data=data,
+            workspace=membership.workspace, campaign=campaign, data=data, references=references,
         )
 
         content_item = ContentItem(
@@ -264,7 +279,7 @@ class ContentService:
         return cls._create_content(membership=membership, campaign=campaign, user=user, data=data,)
 
     @classmethod
-    def _update_content(cls, *, membership, content_item, user, data):
+    def _update_content(cls, *, membership, content_item, user, data, references=None):
         ContentPermission.require_edit(membership=membership, content_item=content_item)
 
         if content_item.status not in EDITABLE_CONTENT_STATUSES:
@@ -284,7 +299,7 @@ class ContentService:
             cls.validate_publication_at(publication_at=data["publication_at"])
 
         data = cls.validate_references(
-            workspace=membership.workspace, campaign=content_item.campaign, data=data,
+            workspace=membership.workspace, campaign=content_item.campaign, data=data, references=references,
         )
 
         update_fields = []
@@ -604,8 +619,11 @@ class ContentCalendarService:
 
             filters["campaign_ids"] = [campaign_id]
 
-        for selected_campaign_id in set(filters.get("campaign_ids") or []):
-            ContentService.get_campaign(workspace=workspace, campaign_id=selected_campaign_id,)
+        campaign_ids = set(filters.get("campaign_ids") or [])
+        if campaign_ids:
+            campaigns = ContentSelector.get_campaigns_by_ids(workspace=workspace, campaign_ids=campaign_ids)
+            if set(campaigns) != campaign_ids:
+                raise NotFound("Campaign not found.")
 
         return filters
 
@@ -629,7 +647,7 @@ class ContentCalendarService:
         )
 
         conflicts = CalendarConflictDetector.detect(
-            content_items=candidates,
+            content_items=candidates.iterator(chunk_size=1000),
             timezone_name=workspace.timezone,
         )
 
@@ -650,7 +668,7 @@ class ContentCalendarService:
         period = cls.get_period(workspace=workspace, filters=filters)
 
         content_items = list(ContentCalendarSelector.get_calendar_events(
-            workspace=workspace, period=period, filters=filters,
+            workspace=workspace, period=period, filters=filters, lightweight=True,
         ))
 
         unscheduled_count = ContentCalendarSelector.get_unscheduled_count(
@@ -685,9 +703,9 @@ class ContentCalendarService:
         filters = cls.prepare_filters(workspace=workspace, filters=filters)
         period = cls.get_period(workspace=workspace, filters=filters)
 
-        content_items = list(ContentCalendarSelector.get_calendar_events(
-            workspace=workspace, period=period, filters=filters,
-        ))
+        content_items = ContentCalendarSelector.get_calendar_events(
+            workspace=workspace, period=period, filters=filters, lightweight=True,
+        ).iterator(chunk_size=1000)
 
         unscheduled_count = ContentCalendarSelector.get_unscheduled_count(
             workspace=workspace, filters=filters,
@@ -725,7 +743,7 @@ class ContentCalendarService:
 
         content_items = list(ContentCalendarSelector.get_calendar_events(
             workspace=workspace, period=period, filters=filters,
-        ))
+        ).select_related(None).defer(None).only("id"))
 
         conflicts = cls.get_visible_conflicts(
             workspace=workspace, period=period, content_items=content_items,
@@ -956,15 +974,15 @@ class PostingPlanService:
         return changes, new_status, status_comment
 
     @classmethod
-    def _update_content(cls, *, membership, content_item, user, data):
-        changes, new_status, status_comment = cls._validate_update(
+    def _update_content(cls, *, membership, content_item, user, data, references=None, validated=None):
+        changes, new_status, status_comment = validated if validated is not None else cls._validate_update(
             membership=membership, content_item=content_item, data=data,
         )
 
         if changes:
             content_item = ContentService._update_content(
                 membership=membership, content_item=content_item,
-                user=user, data=changes,
+                user=user, data=changes, references=references,
             )
 
         if new_status is not None:
@@ -1025,20 +1043,22 @@ class PostingPlanService:
         if set(content_ids) != set(content_map):
             raise NotFound("One or more content items were not found.")
 
+        validated_items = {}
         for item in items:
-            cls._validate_update(
+            validated_items[item["content_id"]] = cls._validate_update(
                 membership=membership,
                 content_item=content_map[item["content_id"]],
                 data=item["changes"],
             )
 
+        references = ContentService.load_references(workspace=membership.workspace, items=[item["changes"] for item in items])
         updated_items = []
 
         for item in items:
             updated_item = cls._update_content(
                 membership=membership,
                 content_item=content_map[item["content_id"]],
-                user=user, data=item["changes"],
+                user=user, data=item["changes"], references=references, validated=validated_items[item["content_id"]],
             )
 
             updated_items.append(updated_item)
@@ -1060,15 +1080,12 @@ class PostingPlanService:
 
         cls.validate_bulk_items(items=items)
 
-        campaigns = {}
+        campaign_ids = {item["campaign_id"] for item in items}
+        campaigns = ContentSelector.get_campaigns_by_ids(workspace=membership.workspace, campaign_ids=campaign_ids)
+        if set(campaigns) != campaign_ids:
+            raise NotFound("Campaign not found.")
 
-        for item in items:
-            campaign_id = item["campaign_id"]
-
-            if campaign_id not in campaigns:
-                campaigns[campaign_id] = ContentService.get_campaign(
-                    workspace=membership.workspace, campaign_id=campaign_id,
-                )
+        references = ContentService.load_references(workspace=membership.workspace, items=items)
 
         created_items = []
 
@@ -1078,7 +1095,7 @@ class PostingPlanService:
 
             content_item = ContentService._create_content(
                 membership=membership, campaign=campaigns[campaign_id],
-                user=user, data=data,
+                user=user, data=data, references=references,
             )
 
             created_items.append(content_item)

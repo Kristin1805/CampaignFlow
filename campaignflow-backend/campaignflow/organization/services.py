@@ -1,11 +1,10 @@
-import hashlib
 from collections import defaultdict
 from datetime import timedelta, time, date
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from django.core.exceptions import ValidationError as DjangoValidationError, ValidationError, ObjectDoesNotExist
+from django.core.exceptions import ValidationError as DjangoValidationError, ObjectDoesNotExist
 from django.db import transaction, IntegrityError
 from django.utils import timezone
 from rest_framework.exceptions import (PermissionDenied, ValidationError as DRFValidationError, NotFound, )
@@ -14,7 +13,7 @@ from .enums import WorkloadStatus
 from .models import Workspace, WorkspaceMember, Skill, WorkspaceMemberSkill, WorkspaceInvitation, \
     WorkspaceMemberTimeOff, WorkspaceMemberAvailability
 from .permissions import WorkspacePermission, WorkspaceAvailabilityPermission
-from .selectors import WorkspaceCapacitySelector, WorkspaceSelector
+from .selectors import WorkspaceCapacitySelector, WorkspaceSelector, WorkspaceMemberSelector, WorkspaceInvitationSelector, WorkspaceMemberTimeOffSelector, WorkspaceMemberAvailabilitySelector, SkillSelector
 from .tasks import send_workspace_invitation_email
 from .validators import validate_time_off_dates
 from .workload import WorkloadCalculator
@@ -22,7 +21,7 @@ from ..campaigns.models import Campaign
 from ..tasks.selectors import TaskWorkloadSelector
 
 
-def validate_workspace_model(workspace: Workspace) -> None:
+def validate_workspace_model(workspace) -> None:
     try:
         workspace.full_clean()
     except DjangoValidationError as exc:
@@ -30,6 +29,34 @@ def validate_workspace_model(workspace: Workspace) -> None:
             raise DRFValidationError(exc.message_dict) from exc
 
         raise DRFValidationError(exc.messages) from exc
+
+
+def lock_workspace(workspace):
+    locked = WorkspaceSelector.get_for_update(workspace_id=workspace.id)
+    if locked is None:
+        raise NotFound("Workspace not found.")
+    return locked
+
+
+def lock_member(*, workspace, member_id):
+    member = WorkspaceMemberSelector.get_by_id(workspace=workspace, member_id=member_id, for_update=True)
+    if member is None:
+        raise NotFound("Workspace member not found.")
+    return member
+
+
+def require_active_user(user):
+    if not user or not user.is_authenticated or not user.is_active:
+        raise PermissionDenied("Authentication required.")
+
+
+def validate_capacity_period(start_date, end_date):
+    try:
+        validate_time_off_dates(start_date=start_date, end_date=end_date)
+    except DjangoValidationError as exc:
+        raise DRFValidationError(exc.message_dict if hasattr(exc, "message_dict") else exc.messages) from exc
+    if (end_date - start_date).days + 1 > 90:
+        raise DRFValidationError({"end_date": "The selected period cannot exceed 90 days."})
 
 
 class WorkspaceMemberService:
@@ -48,40 +75,45 @@ class WorkspaceMemberService:
 
     @transaction.atomic
     def create_member(self, *, user, role: str) -> WorkspaceMember:
+        self.workspace = lock_workspace(self.workspace)
         self.authorize_admin()
         self.validate_role(role)
+        require_active_user(user)
 
         member = WorkspaceMember(workspace=self.workspace, user=user, role=role)
-        member.full_clean()
+        validate_workspace_model(member)
         member.save()
 
         return member
 
     @transaction.atomic
     def update_role(self, *, member: WorkspaceMember, role: str) -> WorkspaceMember:
-        Workspace.objects.select_for_update().get(pk=self.workspace.pk)
+        self.workspace = lock_workspace(self.workspace)
 
         self.authorize_admin()
         self.validate_role(role)
 
-        member = WorkspaceMember.objects.select_for_update().get(pk=member.pk, workspace=self.workspace)
+        member = lock_member(workspace=self.workspace, member_id=member.pk)
 
         if member.role == WorkspaceMember.Role.ADMIN and role != WorkspaceMember.Role.ADMIN:
             self._ensure_another_admin(member=member)
 
+        if member.role == role:
+            return member
+
         member.role = role
-        member.full_clean()
+        validate_workspace_model(member)
         member.save(update_fields=["role"])
 
         return member
 
     @transaction.atomic
     def delete_member(self, *, member: WorkspaceMember) -> None:
-        Workspace.objects.select_for_update().get(pk=self.workspace.pk)
+        self.workspace = lock_workspace(self.workspace)
 
         self.authorize_admin()
 
-        member = WorkspaceMember.objects.select_for_update().get(pk=member.pk, workspace=self.workspace)
+        member = lock_member(workspace=self.workspace, member_id=member.pk)
 
         if member.role == WorkspaceMember.Role.ADMIN:
             self._ensure_another_admin(member=member)
@@ -89,9 +121,7 @@ class WorkspaceMemberService:
         member.delete()
 
     def _ensure_another_admin(self, *, member: WorkspaceMember) -> None:
-        has_another_admin = WorkspaceMember.objects.filter(
-            workspace=self.workspace, role=WorkspaceMember.Role.ADMIN,
-        ).exclude(pk=member.pk).exists()
+        has_another_admin = WorkspaceMemberSelector.has_other_admin(workspace=self.workspace, member_id=member.id)
 
         if not has_another_admin:
             raise PermissionDenied("The last workspace admin cannot be removed.")
@@ -99,6 +129,7 @@ class WorkspaceMemberService:
 
 @transaction.atomic
 def workspace_create(*, created_by, name: str, **extra_fields) -> Workspace:
+    require_active_user(created_by)
     workspace = Workspace(name=name, created_by=created_by, **extra_fields)
     validate_workspace_model(workspace)
     workspace.save()
@@ -119,11 +150,13 @@ class WorkspaceMemberSkillService:
 
     @transaction.atomic
     def assign_skill(self, *, workspace_member: WorkspaceMember, skill: Skill) -> WorkspaceMemberSkill:
+        self.workspace = lock_workspace(self.workspace)
         WorkspacePermission.require_admin(user=self.acting_user, workspace=self.workspace)
 
         if workspace_member.workspace_id != self.workspace.id:
             raise DRFValidationError({"workspace_member": "Member does not belong to this workspace."})
 
+        workspace_member = lock_member(workspace=self.workspace, member_id=workspace_member.id)
         member_skill = WorkspaceMemberSkill(workspace_member=workspace_member, skill=skill)
 
         try:
@@ -137,11 +170,13 @@ class WorkspaceMemberSkillService:
 
     @transaction.atomic
     def remove_skill(self, *, workspace_member: WorkspaceMember, skill: Skill) -> None:
+        self.workspace = lock_workspace(self.workspace)
         WorkspacePermission.require_admin(user=self.acting_user, workspace=self.workspace)
 
         if workspace_member.workspace_id != self.workspace.id:
             raise DRFValidationError({"workspace_member": "Member does not belong to this workspace."})
 
+        workspace_member = lock_member(workspace=self.workspace, member_id=workspace_member.id)
         deleted_count, _ = WorkspaceMemberSkill.objects.filter(workspace_member=workspace_member, skill=skill).delete()
 
         if deleted_count == 0:
@@ -173,6 +208,7 @@ class WorkspaceService:
         if acting_member.workspace_id != workspace.id:
             raise PermissionDenied("Workspace access denied.")
 
+        workspace = lock_workspace(workspace)
         WorkspacePermission.require_admin(user=acting_member.user, workspace=workspace)
 
         allowed_fields = {"name", "timezone", "working_days", "working_hours_per_day"}
@@ -182,8 +218,9 @@ class WorkspaceService:
             if field not in allowed_fields:
                 continue
 
-            setattr(workspace, field, value)
-            update_fields.append(field)
+            if getattr(workspace, field) != value:
+                setattr(workspace, field, value)
+                update_fields.append(field)
 
         if update_fields:
             validate_workspace_model(workspace)
@@ -199,8 +236,11 @@ class WorkspaceInvitationService:
 
     @transaction.atomic
     def create_invitation(self, *, email: str, role: str = WorkspaceMember.Role.MEMBER) -> tuple[WorkspaceInvitation, str]:
+        self.workspace = lock_workspace(self.workspace)
         WorkspacePermission.require_admin(user=self.acting_user, workspace=self.workspace)
 
+        if not isinstance(email, str):
+            raise DRFValidationError({"email": "Invalid email address."})
         email = email.strip().lower()
 
         if role not in WorkspaceMember.Role.values:
@@ -212,10 +252,10 @@ class WorkspaceInvitationService:
         now = timezone.now()
 
         WorkspaceInvitation.objects.filter(
-            workspace=self.workspace, email=email, status=WorkspaceInvitation.Status.PENDING, expires_at__lte=now,
+            workspace=self.workspace, email__iexact=email, status=WorkspaceInvitation.Status.PENDING, expires_at__lte=now,
         ).update(status=WorkspaceInvitation.Status.REVOKED, revoked_at=now)
 
-        if WorkspaceInvitation.objects.filter(workspace=self.workspace, email=email, status=WorkspaceInvitation.Status.PENDING).exists():
+        if WorkspaceInvitation.objects.filter(workspace=self.workspace, email__iexact=email, status=WorkspaceInvitation.Status.PENDING).exists():
             raise DRFValidationError({"email": "An active invitation already exists."})
 
         token, token_hash = WorkspaceInvitation.generate_token()
@@ -243,12 +283,12 @@ class WorkspaceInvitationService:
     @staticmethod
     @transaction.atomic
     def accept_invitation(*, token: str, user) -> WorkspaceMember:
-        if not user or not user.is_authenticated:
-            raise PermissionDenied("Authentication required.")
-
-        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-
-        invitation = WorkspaceInvitation.objects.select_for_update().select_related("workspace").filter(token_hash=token_hash).first()
+        require_active_user(user)
+        invitation = WorkspaceInvitationSelector.get_by_token(token=token)
+        if invitation is None:
+            raise NotFound("Invitation not found.")
+        workspace = lock_workspace(invitation.workspace)
+        invitation = WorkspaceInvitationSelector.get_by_id(workspace=workspace, invitation_id=invitation.id, for_update=True)
 
         if invitation is None:
             raise NotFound("Invitation not found.")
@@ -283,9 +323,10 @@ class WorkspaceInvitationService:
 
     @transaction.atomic
     def revoke_invitation(self, *, invitation_id: UUID) -> None:
+        self.workspace = lock_workspace(self.workspace)
         WorkspacePermission.require_admin(user=self.acting_user, workspace=self.workspace)
 
-        invitation = WorkspaceInvitation.objects.select_for_update().filter(id=invitation_id, workspace=self.workspace).first()
+        invitation = WorkspaceInvitationSelector.get_by_id(workspace=self.workspace, invitation_id=invitation_id, for_update=True)
 
         if invitation is None:
             raise NotFound("Invitation not found.")
@@ -305,24 +346,27 @@ class WorkspaceMemberAvailabilityService:
 
     @transaction.atomic
     def update(self, *, workspace_member: WorkspaceMember, data: dict) -> WorkspaceMemberAvailability:
+        self.workspace = lock_workspace(self.workspace)
+        workspace_member = lock_member(workspace=self.workspace, member_id=workspace_member.pk)
         WorkspaceAvailabilityPermission.require_manage(user=self.acting_user, workspace=self.workspace, target_member=workspace_member)
 
-        WorkspaceMember.objects.select_for_update().get(pk=workspace_member.pk, workspace=self.workspace)
-
         availability, _ = WorkspaceMemberAvailability.objects.get_or_create(workspace_member=workspace_member)
+        changed_fields = []
 
         allowed_fields = {"working_days", "working_hours_per_day"}
 
         for field, value in data.items():
-            if field in allowed_fields:
+            if field in allowed_fields and getattr(availability, field) != value:
                 setattr(availability, field, value)
+                changed_fields.append(field)
 
         try:
             availability.full_clean()
         except DjangoValidationError as exc:
             raise DRFValidationError(exc.message_dict if hasattr(exc, "message_dict") else exc.messages) from exc
 
-        availability.save()
+        if changed_fields:
+            availability.save(update_fields=[*changed_fields, "updated_at"])
 
         return availability
 
@@ -334,18 +378,16 @@ class WorkspaceMemberTimeOffService:
 
     @transaction.atomic
     def create(self, *, workspace_member: WorkspaceMember, start_date, end_date, reason: str = "") -> WorkspaceMemberTimeOff:
+        self.workspace = lock_workspace(self.workspace)
+        workspace_member = lock_member(workspace=self.workspace, member_id=workspace_member.pk)
         WorkspaceAvailabilityPermission.require_manage(user=self.acting_user, workspace=self.workspace, target_member=workspace_member)
-
-        WorkspaceMember.objects.select_for_update().get(pk=workspace_member.pk, workspace=self.workspace)
 
         try:
             validate_time_off_dates(start_date=start_date, end_date=end_date)
         except DjangoValidationError as exc:
             raise DRFValidationError(exc.message_dict if hasattr(exc, "message_dict") else exc.messages) from exc
 
-        if WorkspaceMemberTimeOff.objects.filter(
-            workspace_member=workspace_member, start_date__lte=end_date, end_date__gte=start_date,
-        ).exists():
+        if WorkspaceMemberTimeOffSelector.has_overlapping_period(workspace_member=workspace_member, start_date=start_date, end_date=end_date):
             raise DRFValidationError({"start_date": "Time-off period overlaps with an existing period."})
 
         time_off = WorkspaceMemberTimeOff(workspace_member=workspace_member, start_date=start_date, end_date=end_date, reason=reason,)
@@ -360,11 +402,11 @@ class WorkspaceMemberTimeOffService:
 
     @transaction.atomic
     def delete(self, *, workspace_member: WorkspaceMember, time_off_id: UUID) -> None:
+        self.workspace = lock_workspace(self.workspace)
+        workspace_member = lock_member(workspace=self.workspace, member_id=workspace_member.pk)
         WorkspaceAvailabilityPermission.require_manage(user=self.acting_user, workspace=self.workspace, target_member=workspace_member)
 
-        WorkspaceMember.objects.select_for_update().get(pk=workspace_member.pk, workspace=self.workspace)
-
-        time_off = WorkspaceMemberTimeOff.objects.filter(id=time_off_id, workspace_member=workspace_member).first()
+        time_off = WorkspaceMemberTimeOffSelector.get_by_id(workspace_member=workspace_member, time_off_id=time_off_id, for_update=True)
 
         if time_off is None:
             raise NotFound("Time-off period not found.")
@@ -375,6 +417,7 @@ class WorkspaceMemberTimeOffService:
 class WorkspaceCapacityService:
     @staticmethod
     def calculate_member_capacity(*, member: WorkspaceMember, start_date, end_date) -> dict:
+        validate_capacity_period(start_date, end_date)
         try:
             availability = member.availability
         except ObjectDoesNotExist:
@@ -398,6 +441,8 @@ class WorkspaceCapacityService:
 
             while current_date <= last_date:
                 time_off_dates.add(current_date)
+                if current_date == last_date:
+                    break
                 current_date += timedelta(days=1)
 
         daily_capacity = []
@@ -428,6 +473,8 @@ class WorkspaceCapacityService:
                 "available_hours": available_hours,
             })
 
+            if current_date == end_date:
+                break
             current_date += timedelta(days=1)
 
         return {
@@ -445,6 +492,7 @@ class WorkspaceCapacityService:
 
     @classmethod
     def calculate_team_capacity(cls, *, workspace: Workspace, start_date, end_date) -> dict:
+        validate_capacity_period(start_date, end_date)
         members = WorkspaceCapacitySelector.get_workspace_members(workspace=workspace, start_date=start_date, end_date=end_date,)
 
         member_capacities = [cls.calculate_member_capacity(member=member, start_date=start_date, end_date=end_date) for member in members]
@@ -515,7 +563,14 @@ class WorkspaceWorkloadService:
     @classmethod
     def get_period(cls, *, start_date, end_date, tz):
         start_date = start_date or timezone.now().astimezone(tz).date()
-        end_date = end_date or start_date + timedelta(days=cls.DEFAULT_PERIOD_DAYS - 1)
+        if end_date is None:
+            try:
+                end_date = start_date + timedelta(days=cls.DEFAULT_PERIOD_DAYS - 1)
+            except (OverflowError, TypeError) as exc:
+                raise DRFValidationError({"end_date": "Invalid period."}) from exc
+        validate_capacity_period(start_date, end_date)
+        if end_date == date.max:
+            raise DRFValidationError({"end_date": "End date is outside the supported range."})
 
         if start_date > end_date:
             raise DRFValidationError({"end_date": "End date must not precede start date."})
@@ -631,19 +686,20 @@ class WorkspaceWorkloadService:
         if skill is not None:
             members = [member for member in members if skill in cls.get_member_skills(member=member)]
 
-        tasks = list(TaskWorkloadSelector.get_workspace_workload_tasks(
+        tasks = TaskWorkloadSelector.get_workspace_workload_tasks(
             workspace=workspace, start_date=start_date, end_date=end_date,
             tz=tz, campaign_id=campaign_id,
-        ))
+        )
 
         tasks_by_member = defaultdict(list)
         unassigned_tasks = []
         unscheduled_tasks = []
 
-        for task in tasks:
+        selected_member_ids = {member.id for member in members}
+        for task in tasks.iterator(chunk_size=1000):
             if task.assignee_id is None:
                 unassigned_tasks.append(task.id)
-            else:
+            elif task.assignee_id in selected_member_ids:
                 tasks_by_member[task.assignee_id].append(task)
 
             if not WorkloadCalculator.is_scheduled(task):
@@ -704,4 +760,3 @@ class WorkspaceWorkloadService:
             "timezone": result["timezone"],
             "member": result["members"][0],
         }
-

@@ -9,8 +9,25 @@ from campaignflow.content.models import (
 class ReadOnlyContentAdmin(admin.ModelAdmin):
     actions = None
     list_per_page = 50
-    list_max_show_all = 200
+    list_max_show_all = 0
     show_full_result_count = False
+    show_facets = admin.ShowFacets.NEVER
+
+    deferred_list_fields = ()
+
+    def get_queryset(self, request):
+        queryset = super().get_queryset(request)
+        resolver_match = request.resolver_match
+
+        if (
+            self.deferred_list_fields
+            and resolver_match is not None
+            and resolver_match.url_name
+            == f"{self.opts.app_label}_{self.opts.model_name}_changelist"
+        ):
+            queryset = queryset.defer(*self.deferred_list_fields)
+
+        return queryset
 
     def get_readonly_fields(self, request, obj=None):
         return tuple(field.name for field in self.model._meta.fields)
@@ -31,8 +48,7 @@ class ReadOnlyContentAdmin(admin.ModelAdmin):
         return False
 
 
-@admin.register(ContentPlatform)
-class ContentPlatformAdmin(ReadOnlyContentAdmin):
+class ContentDefinitionAdmin(ReadOnlyContentAdmin):
     list_display = (
         "name", "code", "workspace",
         "is_default", "created_at",
@@ -47,24 +63,16 @@ class ContentPlatformAdmin(ReadOnlyContentAdmin):
     list_select_related = ("workspace",)
 
     ordering = ("name", "id")
+
+
+@admin.register(ContentPlatform)
+class ContentPlatformAdmin(ContentDefinitionAdmin):
+    pass
 
 
 @admin.register(ContentFormat)
-class ContentFormatAdmin(ReadOnlyContentAdmin):
-    list_display = (
-        "name", "code", "workspace",
-        "is_default", "created_at",
-    )
-
-    list_filter = ("is_default",)
-
-    search_fields = (
-        "name", "code", "workspace__name",
-    )
-
-    list_select_related = ("workspace",)
-
-    ordering = ("name", "id")
+class ContentFormatAdmin(ContentDefinitionAdmin):
+    pass
 
 
 @admin.register(ContentItem)
@@ -90,10 +98,19 @@ class ContentItemAdmin(ReadOnlyContentAdmin):
         "campaign", "campaign__workspace",
         "platform", "content_format",
         "assignee", "assignee__user",
-        "related_task", "created_by", "updated_by",
     )
 
-    ordering = ("-created_at", "id")
+    deferred_list_fields = (
+        "description", "copy", "creative_instructions",
+        "cta", "destination_url", "utm_url",
+        "hashtags", "internal_notes",
+    )
+
+    ordering = ("-created_at", "-id")
+
+    sortable_by = (
+        "title", "status", "publication_at", "is_archived",
+    )
 
 
 @admin.register(ContentStatusHistory)
@@ -118,7 +135,23 @@ class ContentStatusHistoryAdmin(ReadOnlyContentAdmin):
         "content_item", "changed_by",
     )
 
-    ordering = ("-created_at", "id")
+    deferred_list_fields = (
+        "comment",
+        "content_item__description",
+        "content_item__copy",
+        "content_item__creative_instructions",
+        "content_item__cta",
+        "content_item__destination_url",
+        "content_item__utm_url",
+        "content_item__hashtags",
+        "content_item__internal_notes",
+    )
+
+    ordering = ("-created_at", "-id")
+
+    sortable_by = (
+        "previous_status", "new_status", "created_at",
+    )
 
 
 @admin.register(PostingPlanPreference)
@@ -139,4 +172,13 @@ class PostingPlanPreferenceAdmin(ReadOnlyContentAdmin):
 
     list_select_related = ("workspace", "user")
 
-    ordering = ("-updated_at", "id")
+    deferred_list_fields = (
+        "visible_columns", "column_order",
+        "column_widths", "default_filters",
+    )
+
+    ordering = ("-updated_at", "-id")
+
+    sortable_by = (
+        "default_ordering", "default_grouping", "updated_at",
+    )

@@ -46,6 +46,14 @@ from campaignflow.documents.apis import (
     DocumentTableAggregationsApi,
     DocumentTablePasteApi,
     DocumentTablePreferencesApi,
+    DocumentVersionListApi,
+    DocumentVersionDetailsApi,
+    DocumentVersionContentApi,
+    DocumentVersionChangesApi,
+    DocumentVersionCompareApi,
+    DocumentVersionCheckpointApi,
+    DocumentVersionRestorePreviewApi,
+    DocumentVersionRestoreApi,
 )
 
 
@@ -69,6 +77,9 @@ TABLE_DETAIL_PREFIX = TABLE_PREFIX + "<uuid:table_id>/"
 
 ROW_PREFIX = TABLE_DETAIL_PREFIX + "rows/"
 ROW_DETAIL_PREFIX = ROW_PREFIX + "<uuid:row_id>/"
+
+DOCUMENT_VERSION_PREFIX = DOCUMENT_DETAIL_PREFIX + "versions/"
+DOCUMENT_VERSION_DETAIL_PREFIX = DOCUMENT_VERSION_PREFIX + "<uuid:version_id>/"
 
 
 urlpatterns = [
@@ -139,4 +150,14 @@ urlpatterns = [
     path(ROW_PREFIX + "reorder/", DocumentTableRowsReorderApi.as_view(), name="document-table-rows-reorder"),
     path(ROW_DETAIL_PREFIX, DocumentTableRowDetailsApi.as_view(), name="document-table-row-details"),
     path(ROW_DETAIL_PREFIX + "duplicate/", DocumentTableRowDuplicateApi.as_view(), name="document-table-row-duplicate"),
+
+    # Document version history
+    path(DOCUMENT_VERSION_PREFIX, DocumentVersionListApi.as_view(), name="document-version-list"),
+    path(DOCUMENT_VERSION_PREFIX + "compare/", DocumentVersionCompareApi.as_view(), name="document-version-compare"),
+    path(DOCUMENT_VERSION_PREFIX + "checkpoint/", DocumentVersionCheckpointApi.as_view(), name="document-version-checkpoint"),
+    path(DOCUMENT_VERSION_DETAIL_PREFIX, DocumentVersionDetailsApi.as_view(), name="document-version-details"),
+    path(DOCUMENT_VERSION_DETAIL_PREFIX + "content/", DocumentVersionContentApi.as_view(), name="document-version-content"),
+    path(DOCUMENT_VERSION_DETAIL_PREFIX + "changes/", DocumentVersionChangesApi.as_view(), name="document-version-changes"),
+    path(DOCUMENT_VERSION_DETAIL_PREFIX + "restore/preview/", DocumentVersionRestorePreviewApi.as_view(), name="document-version-restore-preview"),
+    path(DOCUMENT_VERSION_DETAIL_PREFIX + "restore/", DocumentVersionRestoreApi.as_view(), name="document-version-restore"),
 ]

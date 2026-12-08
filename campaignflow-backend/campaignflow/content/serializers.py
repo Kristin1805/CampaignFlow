@@ -14,6 +14,11 @@ from campaignflow.content.constants import (
     MAX_CALENDAR_FILTER_ITEMS, POSTING_PLAN_MAX_PAGE_SIZE,
     MAX_CALENDAR_RANGE_DAYS, CONTENT_STATUS_TRANSITIONS,
     MEMBER_CONTENT_TRANSITIONS, PUBLICATION_DATE_REQUIRED_STATUSES,
+    CONTENT_MAX_PAGE_SIZE, MAX_CONTENT_TITLE_LENGTH, MAX_CONTENT_TOPIC_LENGTH,
+    MAX_CONTENT_DESCRIPTION_LENGTH, MAX_CONTENT_COPY_LENGTH, MAX_CONTENT_CREATIVE_INSTRUCTIONS_LENGTH,
+    MAX_CONTENT_INTERNAL_NOTES_LENGTH, MAX_CONTENT_CTA_LENGTH, MAX_CONTENT_URL_LENGTH,
+    MAX_CONTENT_HASHTAGS, MAX_CONTENT_HASHTAG_LENGTH, MAX_CONTENT_STATUS_COMMENT_LENGTH,
+    POSTING_PLAN_MIN_COLUMN_WIDTH, POSTING_PLAN_MAX_COLUMN_WIDTH, POSTING_PLAN_DEFAULT_ORDERING,
 )
 from campaignflow.content.enums import (
     ContentStatus, CalendarConflictType, PostingPlanGrouping,
@@ -66,56 +71,37 @@ class CalendarAwareDateTimeField(serializers.DateTimeField):
         return super().to_internal_value(value)
 
 
-class CalendarUUIDListField(serializers.ListField):
+class CalendarListField(serializers.ListField):
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("max_length", MAX_CALENDAR_FILTER_ITEMS)
+        kwargs.setdefault("allow_empty", False)
+        super().__init__(**kwargs)
+
+    def to_internal_value(self, data):
+        if isinstance(data, str):
+            data = [value.strip() for value in data.split(",")]
+
+        elif isinstance(data, (list, tuple)):
+            data = [
+                part.strip() if isinstance(part, str) else part
+                for value in data
+                for part in (
+                    value.split(",") if isinstance(value, str) else [value]
+                )
+            ]
+
+        values = super().to_internal_value(data)
+
+        return list(dict.fromkeys(values))
+
+
+class CalendarUUIDListField(CalendarListField):
     child = serializers.UUIDField()
 
-    def __init__(self, **kwargs):
-        kwargs.setdefault("max_length", MAX_CALENDAR_FILTER_ITEMS)
-        kwargs.setdefault("allow_empty", False)
-        super().__init__(**kwargs)
 
-    def to_internal_value(self, data):
-        if isinstance(data, str):
-            data = [value.strip() for value in data.split(",")]
-
-        elif isinstance(data, (list, tuple)):
-            data = [
-                part.strip() if isinstance(part, str) else part
-                for value in data
-                for part in (
-                    value.split(",") if isinstance(value, str) else [value]
-                )
-            ]
-
-        values = super().to_internal_value(data)
-
-        return list(dict.fromkeys(values))
-
-
-class CalendarStatusListField(serializers.ListField):
+class CalendarStatusListField(CalendarListField):
     child = serializers.ChoiceField(choices=ContentStatus.choices)
-
-    def __init__(self, **kwargs):
-        kwargs.setdefault("max_length", MAX_CALENDAR_FILTER_ITEMS)
-        kwargs.setdefault("allow_empty", False)
-        super().__init__(**kwargs)
-
-    def to_internal_value(self, data):
-        if isinstance(data, str):
-            data = [value.strip() for value in data.split(",")]
-
-        elif isinstance(data, (list, tuple)):
-            data = [
-                part.strip() if isinstance(part, str) else part
-                for value in data
-                for part in (
-                    value.split(",") if isinstance(value, str) else [value]
-                )
-            ]
-
-        values = super().to_internal_value(data)
-
-        return list(dict.fromkeys(values))
 
 
 def validate_date_range(*, date_from, date_to, max_days=None):
@@ -183,34 +169,34 @@ class ContentAssigneeSerializer(serializers.Serializer):
 
 
 class ContentInputSerializer(StrictSerializer):
-    title = serializers.CharField(max_length=255)
+    title = serializers.CharField(max_length=MAX_CONTENT_TITLE_LENGTH)
     topic = serializers.CharField(
-        max_length=255, required=False, allow_blank=True,
+        max_length=MAX_CONTENT_TOPIC_LENGTH, required=False, allow_blank=True,
     )
     description = serializers.CharField(
-        required=False, allow_blank=True, max_length=20000,
+        required=False, allow_blank=True, max_length=MAX_CONTENT_DESCRIPTION_LENGTH,
     )
     copy = serializers.CharField(
-        required=False, allow_blank=True, max_length=50000,
+        required=False, allow_blank=True, max_length=MAX_CONTENT_COPY_LENGTH,
     )
     creative_instructions = serializers.CharField(
-        required=False, allow_blank=True, max_length=20000,
+        required=False, allow_blank=True, max_length=MAX_CONTENT_CREATIVE_INSTRUCTIONS_LENGTH,
     )
     cta = serializers.CharField(
-        max_length=255, required=False, allow_blank=True,
+        max_length=MAX_CONTENT_CTA_LENGTH, required=False, allow_blank=True,
     )
     destination_url = serializers.URLField(
-        max_length=2048, required=False, allow_blank=True,
+        max_length=MAX_CONTENT_URL_LENGTH, required=False, allow_blank=True,
     )
     utm_url = serializers.URLField(
-        max_length=2048, required=False, allow_blank=True,
+        max_length=MAX_CONTENT_URL_LENGTH, required=False, allow_blank=True,
     )
     hashtags = serializers.ListField(
-        child=serializers.CharField(max_length=100),
-        required=False, max_length=100,
+        child=serializers.CharField(max_length=MAX_CONTENT_HASHTAG_LENGTH),
+        required=False, max_length=MAX_CONTENT_HASHTAGS,
     )
     internal_notes = serializers.CharField(
-        required=False, allow_blank=True, max_length=20000,
+        required=False, allow_blank=True, max_length=MAX_CONTENT_INTERNAL_NOTES_LENGTH,
     )
     publication_at = CalendarAwareDateTimeField(
         required=False, allow_null=True,
@@ -228,7 +214,7 @@ class ContentInputSerializer(StrictSerializer):
 
             if (
                 not tag
-                or len(tag) > 99
+                or len(tag) >= MAX_CONTENT_HASHTAG_LENGTH
                 or "#" in tag
                 or any(character.isspace() for character in tag)
             ):
@@ -260,12 +246,12 @@ class ContentUpdateSerializer(ContentInputSerializer):
 class ContentStatusInputSerializer(StrictSerializer):
     status = serializers.ChoiceField(choices=ContentStatus.choices)
     comment = serializers.CharField(
-        required=False, allow_blank=True, max_length=5000,
+        required=False, allow_blank=True, max_length=MAX_CONTENT_STATUS_COMMENT_LENGTH,
     )
 
 
 class ContentDuplicateInputSerializer(StrictSerializer):
-    title = serializers.CharField(max_length=255, required=False)
+    title = serializers.CharField(max_length=MAX_CONTENT_TITLE_LENGTH, required=False)
 
 
 class ContentListFilterSerializer(StrictSerializer):
@@ -287,7 +273,7 @@ class ContentListFilterSerializer(StrictSerializer):
 
     page = serializers.IntegerField(required=False, min_value=1)
     page_size = serializers.IntegerField(
-        required=False, min_value=1, max_value=100,
+        required=False, min_value=1, max_value=CONTENT_MAX_PAGE_SIZE,
     )
 
     def validate(self, attrs):
@@ -420,7 +406,7 @@ class CalendarFilterSerializer(CalendarBaseFilterSerializer):
 class CalendarUnscheduledFilterSerializer(CalendarBaseFilterSerializer):
     page = serializers.IntegerField(required=False, min_value=1)
     page_size = serializers.IntegerField(
-        required=False, min_value=1, max_value=100,
+        required=False, min_value=1, max_value=CONTENT_MAX_PAGE_SIZE,
     )
 
 
@@ -507,6 +493,9 @@ class CalendarEventSerializer(serializers.ModelSerializer):
         ).isoformat()
 
     def get_copy_preview(self, obj):
+        if hasattr(obj, "calendar_copy_preview"):
+            return obj.calendar_copy_preview
+
         return obj.copy[:200]
 
     def get_is_overdue(self, obj):
@@ -616,7 +605,7 @@ class PostingPlanFilterSerializer(CalendarBaseFilterSerializer):
 
     ordering = serializers.ChoiceField(
         choices=POSTING_PLAN_ORDERING_CHOICES,
-        required=False, default="publication_at",
+        required=False, default=POSTING_PLAN_DEFAULT_ORDERING,
     )
 
     grouping = serializers.ChoiceField(
@@ -721,7 +710,7 @@ class PostingPlanUpdateSerializer(ContentUpdateSerializer):
     )
 
     status_comment = serializers.CharField(
-        required=False, allow_blank=True, max_length=5000,
+        required=False, allow_blank=True, max_length=MAX_CONTENT_STATUS_COMMENT_LENGTH,
     )
 
     def get_fields(self):
@@ -789,7 +778,7 @@ class PostingPlanBulkCreateSerializer(StrictSerializer):
 
 
 class PostingPlanDuplicateSerializer(StrictSerializer):
-    title = serializers.CharField(max_length=255, required=False)
+    title = serializers.CharField(max_length=MAX_CONTENT_TITLE_LENGTH, required=False)
     campaign_id = serializers.UUIDField(required=False)
     platform_id = serializers.UUIDField(required=False)
     content_format_id = serializers.UUIDField(required=False)
@@ -812,7 +801,7 @@ class PostingPlanPreferenceSerializer(StrictSerializer):
     )
 
     column_widths = serializers.DictField(
-        child=serializers.IntegerField(min_value=50, max_value=1500),
+        child=serializers.IntegerField(min_value=POSTING_PLAN_MIN_COLUMN_WIDTH, max_value=POSTING_PLAN_MAX_COLUMN_WIDTH),
         required=False,
     )
 
@@ -901,9 +890,16 @@ class PostingPlanRowSerializer(ContentOutputSerializer):
         if obj.publication_at is None:
             return None
 
-        return obj.publication_at.astimezone(
-            ZoneInfo(obj.campaign.workspace.timezone),
-        )
+        cache = getattr(self, "_local_datetime_cache", None)
+        if cache is None:
+            cache = self._local_datetime_cache = {}
+
+        key = (obj.pk, obj.publication_at, obj.campaign.workspace.timezone)
+        if key not in cache:
+            cache.clear()
+            cache[key] = obj.publication_at.astimezone(ZoneInfo(key[2]))
+
+        return cache[key]
 
     def get_publication_date(self, obj):
         local_datetime = self.get_local_datetime(obj)
