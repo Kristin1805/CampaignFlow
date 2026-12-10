@@ -361,3 +361,138 @@ DOCUMENT_VERSION_RESTORE_PREVIEW_TOKEN_MAX_AGE = 15 * 60
 DOCUMENT_VERSION_RESTORE_PREVIEW_TOKEN_SALT = (
     "campaignflow.documents.version_restore_preview"
 )
+
+# Document approval configuration
+
+DOCUMENT_APPROVAL_SUBMISSION_STATUSES = frozenset({
+    DocumentStatus.DRAFT,
+    DocumentStatus.IN_PROGRESS,
+    DocumentStatus.COMPLETED,
+})
+
+DOCUMENT_APPROVAL_MATERIAL_METADATA_FIELDS = frozenset({
+    "title", "description", "category",
+    "template_version_id", "period_start", "period_end",
+})
+
+DOCUMENT_APPROVAL_NON_MATERIAL_METADATA_FIELDS = frozenset({
+    "status", "owner_id",
+})
+
+DOCUMENT_APPROVAL_ARCHIVE_METADATA_FIELDS = frozenset({
+    "is_archived", "archived_at",
+})
+
+DOCUMENT_APPROVAL_MATERIAL_STATE_KEYS = frozenset({
+    "structure", "content", "tables",
+})
+
+DOCUMENT_APPROVAL_MATERIAL_TABLE_FIELDS = frozenset({
+    "id", "section_id", "columns", "settings", "rows",
+})
+
+DOCUMENT_APPROVAL_MATERIAL_ROW_FIELDS = frozenset({
+    "id", "position", "values",
+})
+
+DOCUMENT_APPROVAL_IGNORED_STATE_FIELDS = frozenset({
+    "revision", "schema_revision", "latest_version",
+    "created_at", "updated_at",
+    "created_by_id", "updated_by_id",
+})
+
+DOCUMENT_APPROVAL_NON_MATERIAL_OPERATIONS = frozenset({
+    DocumentVersionOperationType.UPDATE_STATUS,
+    DocumentVersionOperationType.CHECKPOINT,
+})
+
+DOCUMENT_APPROVAL_CONDITIONAL_MATERIAL_OPERATIONS = frozenset({
+    DocumentVersionOperationType.UPDATE_METADATA,
+})
+
+DOCUMENT_APPROVAL_MATERIAL_OPERATIONS = frozenset({
+    DocumentVersionOperationType.UPDATE_CONTENT,
+    DocumentVersionOperationType.AUTOSAVE,
+
+    DocumentVersionOperationType.CREATE_SECTION,
+    DocumentVersionOperationType.UPDATE_SECTION,
+    DocumentVersionOperationType.UPDATE_SECTION_DEFINITION,
+    DocumentVersionOperationType.DELETE_SECTION,
+    DocumentVersionOperationType.REORDER_SECTIONS,
+
+    DocumentVersionOperationType.CREATE_TABLE,
+    DocumentVersionOperationType.UPDATE_TABLE,
+    DocumentVersionOperationType.DELETE_TABLE,
+    DocumentVersionOperationType.UPDATE_TABLE_SETTINGS,
+
+    DocumentVersionOperationType.CREATE_COLUMN,
+    DocumentVersionOperationType.UPDATE_COLUMN,
+    DocumentVersionOperationType.DELETE_COLUMN,
+    DocumentVersionOperationType.REORDER_COLUMNS,
+    DocumentVersionOperationType.UPDATE_COLUMNS,
+
+    DocumentVersionOperationType.CREATE_ROW,
+    DocumentVersionOperationType.UPDATE_ROW,
+    DocumentVersionOperationType.DELETE_ROW,
+    DocumentVersionOperationType.DUPLICATE_ROW,
+    DocumentVersionOperationType.REORDER_ROWS,
+
+    DocumentVersionOperationType.UPDATE_CELL,
+    DocumentVersionOperationType.BULK_CREATE_ROWS,
+    DocumentVersionOperationType.BULK_UPDATE_ROWS,
+    DocumentVersionOperationType.BULK_DELETE_ROWS,
+    DocumentVersionOperationType.BULK_UPDATE_CELLS,
+    DocumentVersionOperationType.PASTE_CELLS,
+
+    DocumentVersionOperationType.UPDATE_FORMULAS,
+    DocumentVersionOperationType.RECALCULATE_FORMULAS,
+})
+
+DOCUMENT_APPROVAL_FORCE_INVALIDATION_OPERATIONS = frozenset({
+    DocumentVersionOperationType.ARCHIVE_DOCUMENT,
+    DocumentVersionOperationType.RESTORE_DOCUMENT,
+    DocumentVersionOperationType.RESTORE_VERSION,
+})
+
+DOCUMENT_APPROVAL_INITIALIZATION_OPERATIONS = frozenset({
+    DocumentVersionOperationType.INITIALIZE,
+    DocumentVersionOperationType.CREATE_DOCUMENT,
+    DocumentVersionOperationType.GENERATE_DOCUMENT,
+    DocumentVersionOperationType.DUPLICATE_DOCUMENT,
+})
+
+DOCUMENT_APPROVAL_MATERIAL_ENTITY_TYPES = frozenset({
+    DocumentVersionEntityType.CONTENT,
+    DocumentVersionEntityType.STRUCTURE,
+
+    DocumentVersionEntityType.SECTION,
+    DocumentVersionEntityType.SECTION_DEFINITION,
+    DocumentVersionEntityType.FIELD,
+    DocumentVersionEntityType.FIELD_DEFINITION,
+    DocumentVersionEntityType.CHECKLIST_ITEM,
+
+    DocumentVersionEntityType.TABLE,
+    DocumentVersionEntityType.TABLE_SETTINGS,
+    DocumentVersionEntityType.COLUMN,
+    DocumentVersionEntityType.ROW,
+    DocumentVersionEntityType.CELL,
+    DocumentVersionEntityType.FORMULA,
+})
+
+DOCUMENT_APPROVAL_CONDITIONAL_ENTITY_TYPES = frozenset({
+    DocumentVersionEntityType.DOCUMENT,
+    DocumentVersionEntityType.METADATA,
+})
+
+DOCUMENT_APPROVAL_PROJECTION_SCHEMA_VERSION = 1
+
+DOCUMENT_APPROVAL_CLIENT_REVIEW_ENABLED = False
+
+DOCUMENT_APPROVAL_INVALIDATION_REASONS = {
+    "material_change": "Document material has changed since submission.",
+    "document_archived": "The document has been archived.",
+    "document_restored": "The document has been restored.",
+    "version_restored": "A historical document version has been restored.",
+    "scope_changed": "The document approval scope has changed.",
+    "history_inconsistent": "Document version history is inconsistent.",
+}

@@ -15,7 +15,7 @@ from campaignflow.documents.validators import DocumentTemplateValidator, Documen
 
 from campaignflow.documents.models import TaskAttachment
 from campaignflow.tasks.models import Task
-from django.db.models import Q
+from django.db.models import Q, Exists, OuterRef, Subquery
 from rest_framework.exceptions import NotFound
 
 from campaignflow.documents.constants import TEMPLATE_ORDERING_FIELDS, DOCUMENT_VERSION_DEFAULT_ORDERING, DOCUMENT_VERSION_ORDERING_FIELDS, DOCUMENT_VERSION_SNAPSHOT_ROW_BATCH_SIZE
@@ -255,6 +255,45 @@ class DocumentSelector:
 
         return queryset.defer("content", "structure_snapshot", "template_version__structure", "template_version__template__draft_structure").order_by(ordering, "id")
 
+    @classmethod
+    def get_approval_target(cls, *, workspace, document_id, lock=False):
+        """Retrieve an active target; callers lock parent rows first."""
+        queryset = cls.get_base_queryset(workspace=workspace).filter(
+            id=document_id,
+            is_archived=False,
+            campaign__client__is_archived=False,
+        ).select_related("campaign__client")
+        if lock:
+            queryset = queryset.select_for_update(of=("self",))
+        document = queryset.first()
+        if document is None:
+            raise NotFound("Document not found.")
+        return document
+
+    @staticmethod
+    def with_approval_summary(*, workspace, queryset):
+        """Annotate request metadata, not approval freshness."""
+        from campaignflow.approvals.constants import APPROVAL_REQUEST_ACTIVE_STATUSES
+        from campaignflow.approvals.enums import ApprovalTargetType
+        from campaignflow.approvals.models import ApprovalRequest
+
+        requests = ApprovalRequest.objects.filter(
+            workspace=workspace,
+            target_type=ApprovalTargetType.DOCUMENT,
+            document_version__document_id=OuterRef("pk"),
+        )
+        latest = requests.order_by("-created_at", "-pk")
+        return queryset.filter(campaign__workspace=workspace).annotate(
+            has_active_approval=Exists(
+                requests.filter(status__in=APPROVAL_REQUEST_ACTIVE_STATUSES),
+            ),
+            latest_approval_id=Subquery(latest.values("pk")[:1]),
+            latest_approval_status=Subquery(latest.values("status")[:1]),
+            latest_approval_version_id=Subquery(
+                latest.values("document_version_id")[:1],
+            ),
+        )
+
     @staticmethod
     def get_published_version(
         *, workspace, template_id, version_id=None, lock=False,
@@ -289,8 +328,8 @@ class DocumentSelector:
             id=owner_id,
             workspace=workspace,
             user__is_active=True,
-        ).exclude(
-            role=WorkspaceMember.Role.GUEST,
+        ).filter(
+            role__in=(WorkspaceMember.Role.ADMIN, WorkspaceMember.Role.MANAGER, WorkspaceMember.Role.MEMBER),
         ).select_related("user").first()
 
 class DocumentReferenceSelector:
@@ -304,7 +343,7 @@ class DocumentReferenceSelector:
 
     @staticmethod
     def get_members(*, workspace, reference_ids):
-        return WorkspaceMember.objects.filter(workspace=workspace, id__in=reference_ids, user__is_active=True).exclude(role=WorkspaceMember.Role.GUEST).select_related('user')
+        return WorkspaceMember.objects.filter(workspace=workspace, id__in=reference_ids, user__is_active=True).filter(role__in=(WorkspaceMember.Role.ADMIN, WorkspaceMember.Role.MANAGER, WorkspaceMember.Role.MEMBER)).select_related('user')
 
     @staticmethod
     def get_content_items(*, workspace, reference_ids):
@@ -588,6 +627,37 @@ class DocumentVersionSelector:
     @classmethod
     def get_latest_version(cls, *, workspace, document_id):
         return cls.get_base_queryset(workspace=workspace, document_id=document_id).order_by('-version_number').first()
+
+    @classmethod
+    def get_approval_version(cls, *, workspace, document_id, version_id):
+        """Resolve an exact immutable version of an active approval target."""
+        version = cls.get_base_queryset(
+            workspace=workspace, document_id=document_id,
+        ).filter(
+            id=version_id,
+            document__is_archived=False,
+            document__campaign__client__is_archived=False,
+        ).first()
+        if version is None:
+            raise DocumentVersionNotFound(
+                document_id=document_id, version_id=version_id,
+            )
+        return version
+
+    @classmethod
+    def get_current_approval_version(cls, *, workspace, document):
+        """Resolve the recorded head; caller must hold the document lock."""
+        version = cls.get_base_queryset(
+            workspace=workspace, document_id=document.id,
+        ).filter(
+            version_number=document.latest_version,
+            document_revision=document.revision,
+            document__is_archived=False,
+            document__campaign__client__is_archived=False,
+        ).first()
+        if version is None:
+            raise ValidationError({"document_version": "Current document version is unavailable."})
+        return version
 
     @classmethod
     def get_nearest_snapshot(cls, *, workspace, document_id, version_number):

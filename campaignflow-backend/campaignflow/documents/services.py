@@ -49,32 +49,58 @@ from campaignflow.documents.changes import DocumentChangeBuilder, _MISSING
 from campaignflow.documents.enums import DocumentVersionOperationType as Operation
 from campaignflow.documents.snapshots import DocumentSnapshotService
 from campaignflow.documents.versioning import DocumentVersionService
+from campaignflow.documents.approval_services import DocumentApprovalService
+from campaignflow.organization.models import Workspace
+from campaignflow.campaigns.models import Campaign
+
+
+def sync_document_approval(*, workspace, document, user, previous_version):
+    document.refresh_from_db()
+    if document.latest_version == previous_version:
+        return
+    if document.is_archived:
+        DocumentApprovalService.handle_document_archived(
+            workspace=workspace, document=document, user=user,
+        )
+    else:
+        DocumentApprovalService.handle_document_mutation(
+            workspace=workspace, document=document, user=user,
+        )
 
 
 @contextmanager
 def document_history(*, document, user, operation):
-    with DocumentVersionService.mutation(workspace=document.campaign.workspace, document_id=document.id, user=user, operation=operation):
-        yield
-    document.refresh_from_db(fields=["latest_version"])
+    workspace = document.campaign.workspace
+    with transaction.atomic():
+        with DocumentVersionService.mutation(workspace=workspace, document_id=document.id, user=user, operation=operation) as locked:
+            previous_version = locked.latest_version
+            yield
+        sync_document_approval(workspace=workspace, document=document, user=user, previous_version=previous_version)
 
 
 @contextmanager
 def row_history(*, table, user, operation, row_ids):
     document = table.document
+    workspace = document.campaign.workspace
     before, after = {}, {}
+
     def build_changes():
         builder = DocumentChangeBuilder(document_id=document.id)
         for row_id in sorted(before.keys() | after.keys()):
             builder.add_row(table_id=table.id, section_id=table.section_id, row_id=row_id, previous=before.get(row_id, _MISSING), new=after.get(row_id, _MISSING))
         return builder.build()
-    with DocumentVersionService.targeted_mutation(workspace=document.campaign.workspace, document_id=document.id, user=user, operation=operation, build_changes=build_changes) as locked:
-        before.update({str(row.id): DocumentSnapshotService.serialize_row(row) for row in table.rows.filter(id__in=row_ids).iterator(chunk_size=200)})
-        yield
-        after.update({str(row.id): DocumentSnapshotService.serialize_row(row) for row in table.rows.filter(id__in=row_ids).iterator(chunk_size=200)})
-        if before != after:
-            locked.revision += 1
-            locked.updated_by = user
-            locked.save(update_fields=["revision", "updated_by", "updated_at"])
+
+    with transaction.atomic():
+        with DocumentVersionService.targeted_mutation(workspace=workspace, document_id=document.id, user=user, operation=operation, build_changes=build_changes) as locked:
+            previous_version = locked.latest_version
+            before.update({str(row.id): DocumentSnapshotService.serialize_row(row) for row in table.rows.filter(id__in=row_ids).iterator(chunk_size=200)})
+            yield
+            after.update({str(row.id): DocumentSnapshotService.serialize_row(row) for row in table.rows.filter(id__in=row_ids).iterator(chunk_size=200)})
+            if before != after:
+                locked.revision += 1
+                locked.updated_by = user
+                locked.save(update_fields=["revision", "updated_by", "updated_at"])
+        sync_document_approval(workspace=workspace, document=document, user=user, previous_version=previous_version)
 
 
 class TaskAttachmentService:
@@ -638,6 +664,32 @@ class DocumentService:
     def get_membership(*, workspace_id, user):
         return DocumentPermission.get_membership(workspace_id=workspace_id, user=user)
 
+    @classmethod
+    def get_mutation_membership(cls, *, workspace_id, user):
+        if not transaction.get_connection().in_atomic_block:
+            raise RuntimeError("Document mutations require an atomic transaction.")
+        cls.get_membership(workspace_id=workspace_id, user=user)
+        if Workspace.objects.select_for_update().filter(pk=workspace_id).first() is None:
+            raise NotFound("Workspace not found.")
+        return cls.get_membership(workspace_id=workspace_id, user=user)
+
+    @staticmethod
+    def lock_campaign_scope(*, workspace, campaign_id):
+        if not transaction.get_connection().in_atomic_block:
+            raise RuntimeError("Campaign locking requires an atomic transaction.")
+        campaign = Campaign.objects.filter(pk=campaign_id, workspace=workspace, is_archived=False).first()
+        if campaign is None:
+            raise NotFound("Campaign not found.")
+        # Resolve the client model from the existing Campaign relation.
+        client_model = Campaign._meta.get_field("client").remote_field.model
+        client = client_model.objects.select_for_update().filter(pk=campaign.client_id, is_archived=False).first()
+        if client is None:
+            raise NotFound("Client not found.")
+        campaign = Campaign.objects.select_for_update().filter(pk=campaign_id, workspace=workspace, client_id=client.pk, is_archived=False).first()
+        if campaign is None:
+            raise NotFound("Campaign not found.")
+        return campaign
+
     @staticmethod
     def validate_fields(*, data, allowed_fields):
         unknown_fields = set(data) - allowed_fields
@@ -647,7 +699,9 @@ class DocumentService:
 
     @staticmethod
     def get_campaign(*, workspace, campaign_id, lock=False):
-        campaign = DocumentSelector.get_campaign(workspace=workspace, campaign_id=campaign_id, lock=lock)
+        if lock:
+            return DocumentService.lock_campaign_scope(workspace=workspace, campaign_id=campaign_id)
+        campaign = DocumentSelector.get_campaign(workspace=workspace, campaign_id=campaign_id, lock=False)
 
         if campaign is None:
             raise NotFound("Campaign not found.")
@@ -685,6 +739,11 @@ class DocumentService:
         cls, *, membership, document_id,
         include_archived=False, lock=False,
     ):
+        if lock:
+            candidate = DocumentSelector.get_by_id(workspace=membership.workspace, document_id=document_id, include_archived=include_archived)
+            if candidate is None:
+                raise NotFound("Document not found.")
+            cls.lock_campaign_scope(workspace=membership.workspace, campaign_id=candidate.campaign_id)
         document = DocumentSelector.get_by_id(
             workspace=membership.workspace,
             document_id=document_id,
@@ -717,7 +776,7 @@ class DocumentService:
 
         queryset = DocumentSelector.get_documents(workspace=membership.workspace, filters=filters)
 
-        return queryset, membership
+        return DocumentSelector.with_approval_summary(workspace=membership.workspace, queryset=queryset), membership
 
     @classmethod
     def get_details(cls, *, workspace_id, document_id, user):
@@ -824,7 +883,7 @@ class DocumentService:
     @classmethod
     @transaction.atomic
     def generate(cls, *, workspace_id, user, data):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        membership = cls.get_mutation_membership(workspace_id=workspace_id, user=user)
 
         prepared = cls.prepare_generation(membership=membership, data=data, lock=True)
 
@@ -841,7 +900,7 @@ class DocumentService:
     @classmethod
     @transaction.atomic
     def create_blank(cls, *, workspace_id, user, data):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        membership = cls.get_mutation_membership(workspace_id=workspace_id, user=user)
 
         DocumentPermission.require_create(membership=membership)
 
@@ -887,7 +946,7 @@ class DocumentService:
     @classmethod
     @transaction.atomic
     def update_metadata(cls, *, workspace_id, document_id, user, data):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        membership = cls.get_mutation_membership(workspace_id=workspace_id, user=user)
 
         document = cls.get_document(membership=membership, document_id=document_id, lock=True)
 
@@ -922,7 +981,7 @@ class DocumentService:
     @classmethod
     @transaction.atomic
     def duplicate(cls, *, workspace_id, document_id, user, data=None):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        membership = cls.get_mutation_membership(workspace_id=workspace_id, user=user)
 
         DocumentPermission.require_create(membership=membership)
 
@@ -959,7 +1018,7 @@ class DocumentService:
     @classmethod
     @transaction.atomic
     def change_status(cls, *, workspace_id, document_id, user, status):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        membership = cls.get_mutation_membership(workspace_id=workspace_id, user=user)
 
         document = cls.get_document(membership=membership, document_id=document_id, lock=True)
 
@@ -998,7 +1057,7 @@ class DocumentService:
     @classmethod
     @transaction.atomic
     def archive(cls, *, workspace_id, document_id, user):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        membership = cls.get_mutation_membership(workspace_id=workspace_id, user=user)
 
         DocumentPermission.require_management(membership=membership)
 
@@ -1017,7 +1076,7 @@ class DocumentService:
     @classmethod
     @transaction.atomic
     def restore(cls, *, workspace_id, document_id, user):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        membership = cls.get_mutation_membership(workspace_id=workspace_id, user=user)
 
         DocumentPermission.require_management(membership=membership)
 
@@ -1036,11 +1095,14 @@ class DocumentService:
     @classmethod
     @transaction.atomic
     def delete(cls, *, workspace_id, document_id, user, confirm=False):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        membership = cls.get_mutation_membership(workspace_id=workspace_id, user=user)
         DocumentPermission.require_management(membership=membership)
         document = cls.get_document(membership=membership, document_id=document_id, include_archived=True, lock=True)
         if not document.is_archived or confirm is not True:
             raise ValidationError("Only archived documents may be permanently deleted with confirmation.")
+        from campaignflow.approvals.models import ApprovalRequest
+        if ApprovalRequest.objects.filter(document_version__document_id=document.pk).exists():
+            raise ValidationError("Documents with approval history cannot be permanently deleted.")
         document.delete()
 
 
@@ -1062,7 +1124,7 @@ class DocumentEditingService:
         cls, *, workspace_id, document_id, user,
         expected_updated_at, structure_edit=False,
     ):
-        membership = DocumentService.get_membership(workspace_id=workspace_id, user=user)
+        membership = DocumentService.get_mutation_membership(workspace_id=workspace_id, user=user)
 
         document = DocumentService.get_document(membership=membership, document_id=document_id, lock=True)
 
@@ -1327,7 +1389,7 @@ class DocumentTableService:
 
     @staticmethod
     def lock_table(*, workspace_id, document_id, table_id, user, expected_schema_revision):
-        membership = DocumentService.get_membership(workspace_id=workspace_id, user=user)
+        membership = DocumentService.get_mutation_membership(workspace_id=workspace_id, user=user)
         document = DocumentService.get_document(membership=membership, document_id=document_id, lock=True)
         DocumentPermission.require_content_edit(membership=membership, document=document)
         table = DocumentTableSelector.get_table(workspace=membership.workspace, document_id=document_id, table_id=table_id, lock=True)

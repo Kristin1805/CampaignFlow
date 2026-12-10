@@ -24,6 +24,17 @@ class WorkspaceDocumentPermission:
             raise PermissionDenied("Authentication required.")
 
     @classmethod
+    def require_valid_membership(cls, *, membership, workspace_id, user):
+        cls.require_authenticated(user=user)
+        cls.require_workspace(membership=membership, workspace_id=workspace_id)
+        if membership.user_id != user.id:
+            raise PermissionDenied("Invalid workspace membership.")
+        current = cls.get_membership(workspace_id=workspace_id, user=user)
+        if current.id != membership.id or current.role != membership.role:
+            raise PermissionDenied("Invalid workspace membership.")
+        return current
+
+    @classmethod
     def get_membership(cls, *, workspace_id, user):
         cls.require_authenticated(user=user)
 
@@ -470,6 +481,18 @@ class DocumentPermission(WorkspaceDocumentPermission):
             )
 
     @classmethod
+    def can_submit_for_approval(cls, *, membership, document, version=None):
+        return DocumentApprovalPermission.can_submit(
+            membership=membership, document=document, version=version,
+        )
+
+    @classmethod
+    def require_submit_for_approval(cls, *, membership, document, version=None):
+        DocumentApprovalPermission.require_submit(
+            membership=membership, document=document, version=version,
+        )
+
+    @classmethod
     def get_actions(cls, *, membership, document):
         can_view = cls.can_view(
             membership=membership, document=document,
@@ -486,6 +509,7 @@ class DocumentPermission(WorkspaceDocumentPermission):
         return {
             "can_view": can_view,
             **DocumentVersionPermission.get_actions(membership=membership, document=document),
+            **DocumentApprovalPermission.get_actions(membership=membership, document=document),
             "can_edit": can_edit,
             "can_edit_content": can_edit_content,
             "can_edit_structure": can_edit_content,
@@ -833,4 +857,76 @@ class DocumentVersionPermission(WorkspaceDocumentPermission):
             "can_create_checkpoint": cls.can_checkpoint(membership=membership, document=document),
             "can_preview_restore_version": can_restore,
             "can_restore_version": can_restore,
+        }
+
+class DocumentApprovalPermission(WorkspaceDocumentPermission):
+    """Internal target authorization; workflow state is enforced by services."""
+
+    @classmethod
+    def can_view_summary(cls, *, membership, document):
+        return DocumentPermission.can_view(
+            membership=membership, document=document,
+        )
+
+    @classmethod
+    def require_view_summary(cls, *, membership, document):
+        DocumentPermission.require_view(
+            membership=membership, document=document,
+        )
+
+    @classmethod
+    def can_submit(cls, *, membership, document, version=None):
+        if not DocumentPermission.can_edit(
+            membership=membership, document=document,
+        ):
+            return False
+
+        if document.campaign.client.is_archived:
+            return False
+
+        if document.status not in DOCUMENT_EDITABLE_STATUSES:
+            return False
+
+        if version is not None:
+            return DocumentVersionPermission.can_view(
+                membership=membership, document=document, version=version,
+            )
+
+        return True
+
+    @classmethod
+    def require_submit(cls, *, membership, document, version=None):
+        DocumentPermission.require_view(
+            membership=membership, document=document,
+        )
+        if version is not None:
+            DocumentVersionPermission.require_version_scope(
+                document=document, version=version,
+            )
+        if not cls.can_submit(
+            membership=membership, document=document, version=version,
+        ):
+            raise PermissionDenied("You cannot submit this document for approval.")
+
+    @classmethod
+    def can_resubmit(cls, *, membership, document, version=None):
+        return cls.can_submit(
+            membership=membership, document=document, version=version,
+        )
+
+    @classmethod
+    def require_resubmit(cls, *, membership, document, version=None):
+        cls.require_submit(
+            membership=membership, document=document, version=version,
+        )
+
+    @classmethod
+    def get_actions(cls, *, membership, document):
+        can_submit = cls.can_submit(membership=membership, document=document)
+        return {
+            "can_view_approval_summary": cls.can_view_summary(
+                membership=membership, document=document,
+            ),
+            "can_submit_for_approval": can_submit,
+            "can_resubmit_for_approval": can_submit,
         }
