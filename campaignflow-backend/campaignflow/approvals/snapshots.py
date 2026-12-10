@@ -628,9 +628,6 @@ class DocumentApprovalSnapshotService:
 
     @staticmethod
     def validate_scope(*, workspace, document, include_archived=False):
-        if document.workspace_id != workspace.id:
-            raise NotFound("Document not found.")
-
         campaign = document.campaign
 
         if campaign.workspace_id != workspace.id:
@@ -851,18 +848,11 @@ class DocumentApprovalSnapshotService:
         if document.campaign.client_id is not None and document.campaign.client.is_archived:
             return True
 
-        current_version = DocumentVersionService.check_head(
+        return not DocumentVersionService.is_approval_version_current(
             workspace=workspace,
             document=document,
+            version_id=version.id,
         )
-
-        if current_version is None:
-            return True
-
-        if current_version.document_revision != document.revision:
-            return True
-
-        return current_version.id != version.id
 
     @classmethod
     def require_current_version(cls, *, workspace, approval_request, document):

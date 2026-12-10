@@ -1,7 +1,7 @@
 import uuid
 
 from django.conf import settings
-from django.core.exceptions import ValidationError
+from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.db import models
 from django.utils import timezone
 
@@ -11,7 +11,7 @@ from campaignflow.content.enums import ContentStatus, PostingPlanGrouping
 
 class ContentPlatform(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    workspace = models.ForeignKey("organization.Workspace", on_delete=models.CASCADE, related_name="content_platforms", db_index=False,)
+    workspace = models.ForeignKey("organization.Workspace", on_delete=models.CASCADE, related_name="content_platforms", db_index=False)
     code = models.SlugField(max_length=100)
     name = models.CharField(max_length=150)
     is_default = models.BooleanField(default=False)
@@ -30,7 +30,7 @@ class ContentPlatform(models.Model):
 
 class ContentFormat(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    workspace = models.ForeignKey("organization.Workspace", on_delete=models.CASCADE, related_name="content_formats", db_index=False,)
+    workspace = models.ForeignKey("organization.Workspace", on_delete=models.CASCADE, related_name="content_formats", db_index=False)
     code = models.SlugField(max_length=100)
     name = models.CharField(max_length=150)
     is_default = models.BooleanField(default=False)
@@ -40,7 +40,7 @@ class ContentFormat(models.Model):
     class Meta:
         ordering = ["name"]
         constraints = [
-            models.UniqueConstraint(fields=["workspace", "code"], name="unique_workspace_content_format",),
+            models.UniqueConstraint(fields=["workspace", "code"], name="unique_workspace_content_format"),
         ]
 
     def __str__(self):
@@ -50,11 +50,11 @@ class ContentFormat(models.Model):
 class ContentItem(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
 
-    campaign = models.ForeignKey("campaigns.Campaign", on_delete=models.CASCADE, related_name="content_items", db_index=False,)
-    platform = models.ForeignKey(ContentPlatform, on_delete=models.PROTECT, related_name="content_items", db_index=False,)
-    content_format = models.ForeignKey(ContentFormat, on_delete=models.PROTECT, related_name="content_items", db_index=False,)
-    assignee = models.ForeignKey("organization.WorkspaceMember", on_delete=models.SET_NULL, null=True, blank=True, related_name="assigned_content_items", db_index=False,)
-    related_task = models.ForeignKey("tasks.Task", on_delete=models.SET_NULL, null=True, blank=True, related_name="content_items",)
+    campaign = models.ForeignKey("campaigns.Campaign", on_delete=models.CASCADE, related_name="content_items", db_index=False)
+    platform = models.ForeignKey(ContentPlatform, on_delete=models.PROTECT, related_name="content_items", db_index=False)
+    content_format = models.ForeignKey(ContentFormat, on_delete=models.PROTECT, related_name="content_items", db_index=False)
+    assignee = models.ForeignKey("organization.WorkspaceMember", on_delete=models.SET_NULL, null=True, blank=True, related_name="assigned_content_items", db_index=False)
+    related_task = models.ForeignKey("tasks.Task", on_delete=models.SET_NULL, null=True, blank=True, related_name="content_items")
 
     title = models.CharField(max_length=255)
     topic = models.CharField(max_length=255, blank=True, default="")
@@ -147,7 +147,7 @@ class ContentItem(models.Model):
 
         try:
             campaign = self.campaign
-        except models.ObjectDoesNotExist:
+        except ObjectDoesNotExist:
             raise ValidationError({"campaign": "Invalid campaign."})
 
         workspace_id = campaign.workspace_id
@@ -172,14 +172,14 @@ class ContentItem(models.Model):
                     errors["assignee"] = "Assignee does not belong to this workspace."
                 elif self.assignee.role == "guest" or not self.assignee.user.is_active:
                     errors["assignee"] = "Assignee is not eligible for content assignment."
-            except models.ObjectDoesNotExist:
+            except ObjectDoesNotExist:
                 errors["assignee"] = "Invalid assignee."
 
         if self.related_task_id:
             try:
                 if self.related_task.campaign_id != self.campaign_id:
                     errors["related_task"] = "Related task does not belong to this campaign."
-            except models.ObjectDoesNotExist:
+            except ObjectDoesNotExist:
                 errors["related_task"] = "Invalid related task."
 
         if self.status in PUBLICATION_DATE_REQUIRED_STATUSES and self.publication_at is None:
@@ -212,16 +212,14 @@ class ContentItem(models.Model):
 class ContentStatusHistory(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     content_item = models.ForeignKey(
-        ContentItem, on_delete=models.CASCADE,
-        related_name="status_history", db_index=False,
+        ContentItem, on_delete=models.CASCADE, related_name="status_history", db_index=False,
     )
     previous_status = models.CharField(
         max_length=30, choices=ContentStatus.choices, blank=True, default="",
     )
     new_status = models.CharField(max_length=30, choices=ContentStatus.choices)
     changed_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL, on_delete=models.PROTECT,
-        related_name="content_status_changes",
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="content_status_changes",
     )
     comment = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
@@ -242,12 +240,10 @@ class ContentStatusHistory(models.Model):
 class PostingPlanPreference(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     workspace = models.ForeignKey(
-        "organization.Workspace", on_delete=models.CASCADE,
-        related_name="posting_plan_preferences", db_index=False,
+        "organization.Workspace", on_delete=models.CASCADE, related_name="posting_plan_preferences", db_index=False,
     )
     user = models.ForeignKey(
-        settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
-        related_name="posting_plan_preferences",
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="posting_plan_preferences",
     )
 
     visible_columns = models.JSONField(default=list, blank=True)
@@ -256,8 +252,7 @@ class PostingPlanPreference(models.Model):
 
     default_ordering = models.CharField(max_length=100, default="publication_at")
     default_grouping = models.CharField(
-        max_length=50, choices=PostingPlanGrouping.choices,
-        default=PostingPlanGrouping.NONE,
+        max_length=50, choices=PostingPlanGrouping.choices, default=PostingPlanGrouping.NONE,
     )
     default_filters = models.JSONField(default=dict, blank=True)
 

@@ -1,7 +1,8 @@
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from django.db.models import Q, F, Count
+from django.db import transaction
+from django.db.models import Q, F, Count, Exists, OuterRef, Subquery
 from django.db.models.functions import Substr
 from django.utils import timezone
 
@@ -52,7 +53,7 @@ class ContentSelector:
 
     @staticmethod
     def get_assignable_members_by_ids(*, workspace, member_ids):
-        return WorkspaceMember.objects.filter(workspace=workspace, user__is_active=True, id__in=member_ids).exclude(role=WorkspaceMember.Role.GUEST).select_related("user").in_bulk()
+        return WorkspaceMember.objects.filter(workspace=workspace, user__is_active=True, id__in=member_ids).filter(role__in=(WorkspaceMember.Role.ADMIN, WorkspaceMember.Role.MANAGER, WorkspaceMember.Role.MEMBER)).select_related("user").in_bulk()
 
     @staticmethod
     def get_related_tasks_by_ids(*, workspace, task_ids):
@@ -145,7 +146,7 @@ class ContentSelector:
     def get_assignable_member(*, workspace, member_id):
         return WorkspaceMember.objects.filter(
             id=member_id, workspace=workspace, user__is_active=True,
-        ).exclude(role=WorkspaceMember.Role.GUEST).select_related("user").first()
+        ).filter(role__in=(WorkspaceMember.Role.ADMIN, WorkspaceMember.Role.MANAGER, WorkspaceMember.Role.MEMBER)).select_related("user").first()
 
     @staticmethod
     def get_related_task(*, campaign, task_id):
@@ -161,6 +162,59 @@ class ContentSelector:
             queryset = queryset.filter(is_archived=False)
 
         return queryset.first()
+
+
+    @classmethod
+    def get_for_approval(cls, *, workspace, content_id, include_archived=False):
+        queryset = cls.get_base_queryset(workspace=workspace).select_related("campaign__client").filter(id=content_id)
+        if not include_archived:
+            queryset = queryset.filter(is_archived=False)
+        return queryset.first()
+
+    @classmethod
+    def get_for_approval_update(cls, *, workspace, content_id, include_archived=False):
+        if not transaction.get_connection().in_atomic_block:
+            raise RuntimeError("Approval target locking requires an active transaction.")
+        queryset = cls.get_base_queryset(workspace=workspace).select_related("campaign__client").select_for_update(of=("self",)).filter(id=content_id)
+        if not include_archived:
+            queryset = queryset.filter(is_archived=False)
+        return queryset.first()
+
+    @staticmethod
+    def get_active_approval(*, workspace, content_id, for_update=False):
+        from campaignflow.approvals.enums import ApprovalTargetType
+        from campaignflow.approvals.selectors import ApprovalRequestSelector
+
+        return ApprovalRequestSelector.get_active_for_target(workspace_id=workspace.id, target_type=ApprovalTargetType.CONTENT, target_id=content_id, for_update=for_update)
+
+    @staticmethod
+    def get_latest_approval(*, workspace, content_id):
+        from campaignflow.approvals.enums import ApprovalTargetType
+        from campaignflow.approvals.selectors import ApprovalRequestSelector
+
+        return ApprovalRequestSelector.get_latest_for_target(workspace_id=workspace.id, target_type=ApprovalTargetType.CONTENT, target_id=content_id)
+
+    @staticmethod
+    def get_latest_approved_request(*, workspace, content_id):
+        from campaignflow.approvals.enums import ApprovalTargetType
+        from campaignflow.approvals.selectors import ApprovalRequestSelector
+
+        return ApprovalRequestSelector.get_latest_approved_for_target(workspace_id=workspace.id, target_type=ApprovalTargetType.CONTENT, target_id=content_id)
+
+    @staticmethod
+    def with_approval_summary(*, workspace, queryset):
+        from campaignflow.approvals.enums import ApprovalTargetType, ApprovalRequestStatus
+        from campaignflow.approvals.selectors import ApprovalRequestSelector
+
+        requests = ApprovalRequestSelector.get_scoped_queryset(workspace_id=workspace.id, include_archived=True).filter(
+            target_type=ApprovalTargetType.CONTENT, content_item_id=OuterRef("pk"),
+        ).order_by("-created_at", "-id")
+        active = requests.filter(status__in=(ApprovalRequestStatus.PENDING, ApprovalRequestStatus.IN_PROGRESS))
+        return queryset.filter(campaign__workspace=workspace).annotate(
+            has_active_approval=Exists(active),
+            latest_approval_id=Subquery(requests.values("id")[:1]),
+            latest_approval_status=Subquery(requests.values("status")[:1]),
+        )
 
 
 class ContentPlatformSelector:

@@ -332,20 +332,14 @@ class ApprovalRequestPermission(ApprovalBasePermission):
 
     @classmethod
     def require_content_submission(cls, *, membership, content_item, user):
-        workspace_id = content_item.campaign.workspace_id
+        from campaignflow.content.permissions import ContentPermission
 
-        cls.require_internal_member(membership=membership, workspace_id=workspace_id, user=user)
-
-        if content_item.is_archived or content_item.campaign.is_archived:
-            raise PermissionDenied("Archived content cannot be submitted for approval.")
-
-        if cls.can_manage(membership):
-            return
-
-        if content_item.assignee_id == membership.id:
-            return
-
-        raise PermissionDenied("You cannot submit this content for approval.")
+        ContentPermission.require_valid_membership(
+            membership=membership, workspace_id=content_item.campaign.workspace_id, user=user,
+        )
+        ContentPermission.require_submit_for_approval(
+            membership=membership, content_item=content_item,
+        )
 
     @classmethod
     def require_document_submission(cls, *, membership, document, user):
@@ -421,6 +415,15 @@ class ApprovalRequestPermission(ApprovalBasePermission):
         if approval_request.client_id != approval_request.campaign.client_id:
             return False
 
+        if approval_request.campaign.is_archived or approval_request.client.is_archived:
+            return False
+
+        if not ClientReviewerAccessSelector.has_active_access(
+            workspace_id=approval_request.workspace_id,
+            client_id=approval_request.client_id, member_id=membership.id,
+        ):
+            return False
+
         return ApprovalRequestSelector.get_requests_for_reviewer(
             workspace_id=approval_request.workspace_id,
             member_id=membership.id,
@@ -491,6 +494,12 @@ class ApprovalReviewerPermission(ApprovalBasePermission):
 
     @classmethod
     def require_client_reviewer(cls, *, membership, approval_request, user=None):
+        if approval_request.client_id is None:
+            raise PermissionDenied("Client reviewer access is required.")
+
+        if approval_request.campaign.is_archived or approval_request.client.is_archived:
+            raise PermissionDenied("Archived clients or campaigns cannot receive client reviews.")
+
         if approval_request.client_id != approval_request.campaign.client_id:
             raise PermissionDenied("The approval request no longer belongs to this client.")
 

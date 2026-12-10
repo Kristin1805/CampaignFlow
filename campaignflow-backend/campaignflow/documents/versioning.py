@@ -47,6 +47,53 @@ class DocumentVersionService:
             raise DocumentVersionIntegrityError(document_id=document.id)
         return head
 
+    @classmethod
+    def is_approval_version_current(cls, *, workspace, document, version_id):
+        """Check immutable version lineage, without loading historical payloads.
+
+        Only explicitly non-material operations may follow a submitted version.
+        Unknown operations fail closed. Call under the target lock for decisions.
+        """
+        if (document.campaign.workspace_id != workspace.pk
+                or document.is_archived or document.campaign.is_archived
+                or (document.campaign.client_id is not None
+                    and document.campaign.client.is_archived) or not version_id):
+            return False
+        versions = DocumentVersionSelector.get_base_queryset(
+            workspace=workspace, document_id=document.pk,
+        )
+        submitted = versions.filter(pk=version_id).first()
+        head = cls.check_head(workspace=workspace, document=document)
+        if (submitted is None or head is None
+                or head.document_revision != document.revision
+                or submitted.version_number > head.version_number):
+            return False
+        cls.check_schema(submitted)
+        cls.check_schema(head)
+        expected = submitted.version_number + 1
+        revision = submitted.document_revision
+        for number, operation, change_count, current_revision, schema in (
+            versions.filter(version_number__gt=submitted.version_number,
+                            version_number__lte=head.version_number)
+            .order_by('version_number')
+            .values_list('version_number', 'operation_type', 'change_count',
+                         'document_revision', 'schema_version').iterator(chunk_size=500)
+        ):
+            if (number != expected or current_revision < revision
+                    or schema not in C.DOCUMENT_HISTORY_SUPPORTED_SCHEMA_VERSIONS
+                    or operation != Operation.CHECKPOINT or change_count != 0
+                    or current_revision != revision):
+                return False
+            expected += 1
+            revision = current_revision
+        return expected == head.version_number + 1
+
+    @staticmethod
+    def is_approval_material_version(*, version):
+        """Conservative policy until metadata change entities are verified."""
+        return not (version.operation_type == Operation.CHECKPOINT
+                    and version.change_count == 0)
+
     @staticmethod
     def serialize_change(change):
         result = {field: getattr(change, field) for field in C.DOCUMENT_VERSION_CHANGE_FIELDS}
@@ -165,6 +212,8 @@ class DocumentVersionService:
             document.refresh_from_db()
             state = DocumentSnapshotService.capture(workspace=workspace, document=document)
             if _equal(previous, state):
+                if operation == Operation.RESTORE_VERSION:
+                    cls._persist(workspace=workspace, document=document, operation=operation, user=user, changes=[], state=state, force_snapshot=True, summary=summary, description=description, restored_from=restored_from)
                 return
             try:
                 changes = DocumentChangeEngine.diff(document_id=document.id, previous=previous, new=state)

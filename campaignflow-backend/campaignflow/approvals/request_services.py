@@ -47,6 +47,7 @@ from campaignflow.approvals.validators import (
 from campaignflow.approvals.snapshots import ApprovalSnapshotService
 from campaignflow.approvals.workflow_services import ApprovalWorkflowService
 
+from campaignflow.organization.models import Workspace
 from campaignflow.organization.selectors import WorkspaceSelector
 from campaignflow.clients.selectors import ClientSelector
 from campaignflow.campaigns.models import Campaign
@@ -106,7 +107,7 @@ class ApprovalRequestService:
     def get_locked_workspace(cls, *, workspace):
         cls.require_atomic_transaction()
 
-        locked_workspace = WorkspaceSelector.get_for_update(workspace_id=workspace.id)
+        locked_workspace = Workspace.objects.select_for_update().filter(pk=workspace.id).first()
 
         if locked_workspace is None:
             raise NotFound("Workspace not found.")
@@ -120,8 +121,8 @@ class ApprovalRequestService:
         if client_id is None:
             return None
 
-        client = ClientSelector.get_for_update(
-            workspace_id=workspace.id, client_id=client_id, include_archived=True,
+        client = ClientSelector.get_by_id(
+            workspace=workspace, client_id=client_id, include_archived=True, lock=True,
         )
 
         if client is None:
@@ -822,11 +823,16 @@ class ApprovalRequestService:
             user=user,
         )
 
-        cls.validate_no_active_request(
-            workspace=workspace,
-            target_type=target_type,
-            target_id=target.id,
-        )
+        if target_type == ApprovalTargetType.CONTENT:
+            from campaignflow.content.approval_services import ContentApprovalService
+
+            ContentApprovalService.validate_submission(
+                workspace=workspace, content_item=target, membership=membership, user=user,
+            )
+        else:
+            cls.validate_no_active_request(
+                workspace=workspace, target_type=target_type, target_id=target.id,
+            )
 
         previous_request = cls.get_previous_request(
             workspace=workspace,
@@ -891,6 +897,11 @@ class ApprovalRequestService:
             approval_request=approval_request,
             runtime_configuration=runtime_configuration,
         )
+
+        if target_type == ApprovalTargetType.CONTENT:
+            ContentApprovalService.handle_submission(
+                workspace=workspace, content_item=target, approval_request=approval_request, user=user,
+            )
 
         return cls.get_request_details(
             workspace=workspace,
