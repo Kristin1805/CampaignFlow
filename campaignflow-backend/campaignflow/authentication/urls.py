@@ -1,13 +1,7 @@
-
 from django.urls import path
 
-from .apis import (
-    CsrfTokenApi,
-    RegisterApi,
-    LoginApi,
-    LogoutApi,
-    CurrentUserApi,
-)
+from .apis import CsrfTokenApi, RegisterApi, LoginApi, LogoutApi, CurrentUserApi
+
 
 urlpatterns = [
     path("csrf/", CsrfTokenApi.as_view(), name="auth-csrf"),
