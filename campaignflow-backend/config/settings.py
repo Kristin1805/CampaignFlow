@@ -50,6 +50,7 @@ INSTALLED_APPS = [
     "campaignflow.content.apps.ContentConfig",
     "campaignflow.comments.apps.CommentsConfig",
     "campaignflow.media.apps.MediaConfig",
+    "campaignflow.imports.apps.ImportsConfig",
 ]
 
 MIDDLEWARE = [
