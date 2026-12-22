@@ -41,7 +41,15 @@ class DocumentSnapshotService:
 
     @staticmethod
     def validate_scope(*, workspace, document):
-        if document.workspace_id != workspace.id or document.campaign.is_archived:
+        campaign = document.campaign
+        if (
+            document.workspace_id != workspace.id
+            or campaign.is_archived
+            or (
+                campaign.client_id is not None
+                and (campaign.client.workspace_id != workspace.id or campaign.client.is_archived)
+            )
+        ):
             raise DocumentVersionIntegrityError(document_id=document.id)
 
     @classmethod
@@ -98,8 +106,12 @@ class DocumentSnapshotService:
         return snapshot
 
     @classmethod
-    def load(cls, *, workspace, document_id, version_id):
-        scope = dict(workspace=workspace, document_id=document_id, version_id=version_id)
+    def load(cls, *, workspace, document_id, version_id, include_archived_campaign=False):
+        # The caller must authorize historical approval access before opting in.
+        scope = dict(
+            workspace=workspace, document_id=document_id, version_id=version_id,
+            include_archived_campaign=include_archived_campaign,
+        )
         version = DocumentVersionSelector.get_version(**scope)
         snapshot = DocumentVersionSelector.get_snapshot(**scope)
         if snapshot is None or version.storage_type != DocumentVersionStorageType.SNAPSHOT:

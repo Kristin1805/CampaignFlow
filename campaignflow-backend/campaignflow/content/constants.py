@@ -262,3 +262,101 @@ POSTING_PLAN_FILTERABLE_COLUMN_IDS = frozenset(
     for column in POSTING_PLAN_COLUMN_DEFINITIONS
     if column[6]
 )
+# Content approval configuration
+
+CONTENT_APPROVAL_SUBMISSION_STATUSES = frozenset({
+    ContentStatus.DRAFT,
+    ContentStatus.IN_PROGRESS,
+    ContentStatus.CHANGES_REQUESTED,
+})
+
+CONTENT_APPROVAL_PENDING_STATUS = ContentStatus.IN_REVIEW
+CONTENT_APPROVAL_APPROVED_STATUS = ContentStatus.APPROVED
+CONTENT_APPROVAL_CHANGES_REQUESTED_STATUS = ContentStatus.CHANGES_REQUESTED
+CONTENT_APPROVAL_CANCELLED_STATUS = ContentStatus.IN_PROGRESS
+CONTENT_APPROVAL_SUPERSEDED_STATUS = ContentStatus.IN_PROGRESS
+
+
+CONTENT_APPROVAL_PROTECTED_STATUSES = frozenset({
+    ContentStatus.APPROVED,
+    ContentStatus.SCHEDULED,
+    ContentStatus.PUBLISHED,
+})
+
+
+CONTENT_APPROVAL_MANAGED_STATUSES = frozenset({
+    ContentStatus.IN_REVIEW,
+    ContentStatus.APPROVED,
+    ContentStatus.CHANGES_REQUESTED,
+})
+
+
+CONTENT_APPROVAL_INVALIDATABLE_STATUSES = frozenset({
+    ContentStatus.IN_REVIEW,
+    ContentStatus.APPROVED,
+    ContentStatus.SCHEDULED,
+})
+
+
+CONTENT_APPROVAL_SNAPSHOT_FIELDS = frozenset({
+    "title",
+    "topic",
+    "description",
+    "copy",
+    "creative_instructions",
+    "cta",
+    "destination_url",
+    "utm_url",
+    "hashtags",
+    "platform_id",
+    "content_format_id",
+    "publication_at",
+})
+
+
+CONTENT_APPROVAL_NON_MATERIAL_FIELDS = frozenset({
+    "internal_notes",
+    "assignee_id",
+    "related_task_id",
+})
+
+
+CONTENT_APPROVAL_STATUS_UPDATE_FIELDS = (
+    "status",
+    "updated_by",
+    "updated_at",
+)
+
+
+CONTENT_APPROVAL_HISTORY_COMMENTS = {
+    "submitted": "Content submitted for approval.",
+    "approved": "Content approved through approval workflow.",
+    "changes_requested": "Changes requested through approval workflow.",
+    "cancelled": "Content approval request cancelled.",
+    "superseded": "Approval invalidated because the content has changed.",
+    "approval_invalidated": "Content has changed since its last approval.",
+}
+
+
+CONTENT_APPROVAL_LIFECYCLE_TRANSITIONS = {
+    ContentStatus.DRAFT: frozenset({
+        ContentStatus.IN_REVIEW,
+    }),
+    ContentStatus.IN_PROGRESS: frozenset({
+        ContentStatus.IN_REVIEW,
+    }),
+    ContentStatus.CHANGES_REQUESTED: frozenset({
+        ContentStatus.IN_REVIEW,
+    }),
+    ContentStatus.IN_REVIEW: frozenset({
+        ContentStatus.APPROVED,
+        ContentStatus.CHANGES_REQUESTED,
+        ContentStatus.IN_PROGRESS,
+    }),
+    ContentStatus.APPROVED: frozenset({
+        ContentStatus.IN_PROGRESS,
+    }),
+    ContentStatus.SCHEDULED: frozenset({
+        ContentStatus.IN_PROGRESS,
+    }),
+}

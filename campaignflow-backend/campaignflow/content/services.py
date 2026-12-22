@@ -6,12 +6,15 @@ from django.db.models.deletion import ProtectedError
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
+from campaignflow.content.approval_services import ContentApprovalService
+from campaignflow.organization.models import Workspace
+from campaignflow.campaigns.models import Campaign
 from campaignflow.content.calendar import CalendarPeriod, CalendarCalculator, CalendarConflictDetector
 from campaignflow.content.constants import (
     DEFAULT_CONTENT_PLATFORMS, DEFAULT_CONTENT_FORMATS,
     CONTENT_STATUS_TRANSITIONS, EDITABLE_CONTENT_STATUSES,
     PUBLICATION_DATE_REQUIRED_STATUSES, MAX_BULK_RESCHEDULE_ITEMS,
-    MAX_POSTING_PLAN_BULK_ITEMS,
+    MAX_POSTING_PLAN_BULK_ITEMS, CONTENT_APPROVAL_SNAPSHOT_FIELDS,
 )
 from campaignflow.content.enums import ContentStatus, CalendarView
 from campaignflow.content.exceptions import PostingPlanConflict
@@ -34,6 +37,47 @@ def validate_content_model(instance):
         raise ValidationError(
             exc.message_dict if hasattr(exc, "message_dict") else exc.messages
         ) from exc
+
+
+def get_mutation_membership(*, workspace_id, user):
+    # Workspace is the first lock for all approval-aware mutations.
+    ContentPermission.get_membership(workspace_id=workspace_id, user=user)
+    workspace = Workspace.objects.select_for_update().filter(pk=workspace_id).first()
+    if workspace is None:
+        raise NotFound("Workspace not found.")
+    return ContentPermission.get_membership(workspace_id=workspace_id, user=user)
+
+
+def lock_content_campaigns(*, workspace, content_ids=(), campaign_ids=()):
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError("Content mutations require an atomic transaction.")
+
+    ids = set(campaign_ids)
+    ids.update(ContentItem.objects.filter(
+        campaign__workspace=workspace, id__in=content_ids,
+    ).values_list("campaign_id", flat=True))
+
+    references = dict(Campaign.objects.filter(
+        workspace=workspace, id__in=ids,
+    ).values_list("id", "client_id"))
+
+    if set(references) != ids:
+        raise NotFound("Campaign not found.")
+
+    client_ids = {value for value in references.values() if value is not None}
+    client_model = Campaign._meta.get_field("client").remote_field.model
+    clients = list(client_model.objects.filter(
+        workspace=workspace, id__in=client_ids,
+    ).order_by("id").select_for_update(of=("self",)).values_list("id", flat=True))
+    if set(clients) != client_ids:
+        raise NotFound("Client not found.")
+
+    campaigns = list(Campaign.objects.filter(
+        workspace=workspace, id__in=ids,
+    ).order_by("id").select_for_update(of=("self",)))
+    if {campaign.id: campaign.client_id for campaign in campaigns} != references:
+        raise ValidationError({"campaign": "Campaign scope has changed. Please retry."})
+    return {campaign.id: campaign for campaign in campaigns}
 
 
 class ContentDefaultsService:
@@ -92,6 +136,9 @@ class ContentService:
 
     @staticmethod
     def get_content_item(*, workspace, content_id, include_archived=False, lock=False):
+        if lock:
+            lock_content_campaigns(workspace=workspace, content_ids=[content_id])
+
         selector = ContentSelector.get_locked_content if lock else ContentSelector.get_by_id
 
         content_item = selector(
@@ -223,7 +270,17 @@ class ContentService:
     def _create_content(cls, *, membership, campaign, user, data, references=None):
         ContentPermission.require_management(membership=membership)
 
-        if campaign.workspace_id != membership.workspace_id or campaign.is_archived:
+        if (
+            campaign.workspace_id != membership.workspace_id
+            or campaign.is_archived
+            or (
+                campaign.client_id is not None
+                and (
+                    campaign.client.workspace_id != membership.workspace_id
+                    or campaign.client.is_archived
+                )
+            )
+        ):
             raise NotFound("Campaign not found.")
 
         data = dict(data)
@@ -269,12 +326,14 @@ class ContentService:
     @classmethod
     @transaction.atomic
     def create(cls, *, workspace_id, campaign_id, user, data):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        membership = get_mutation_membership(workspace_id=workspace_id, user=user)
         ContentPermission.require_management(membership=membership)
 
-        campaign = cls.get_campaign(
-            workspace=membership.workspace, campaign_id=campaign_id,
-        )
+        campaign = lock_content_campaigns(
+            workspace=membership.workspace, campaign_ids=[campaign_id],
+        ).get(campaign_id)
+        if campaign is None or campaign.is_archived:
+            raise NotFound("Campaign not found.")
 
         return cls._create_content(membership=membership, campaign=campaign, user=user, data=data,)
 
@@ -317,14 +376,24 @@ class ContentService:
         content_item.updated_by = user
 
         validate_content_model(content_item)
+        # Every material edit advances identity, including an edit back to
+        # previously approved text. Operational changes do not.
+        if set(update_fields) & CONTENT_APPROVAL_SNAPSHOT_FIELDS:
+            content_item.approval_revision += 1
+            update_fields.append("approval_revision")
+
         content_item.save(update_fields=[*update_fields, "updated_by", "updated_at"])
+
+        ContentApprovalService.handle_content_mutation(
+            workspace=membership.workspace, content_item=content_item, user=user,
+        )
 
         return content_item
 
     @classmethod
     @transaction.atomic
     def update(cls, *, workspace_id, content_id, user, data):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        membership = get_mutation_membership(workspace_id=workspace_id, user=user)
 
         content_item = cls.get_content_item(
             workspace=membership.workspace, content_id=content_id, lock=True,
@@ -336,6 +405,10 @@ class ContentService:
     def _change_status(cls, *, membership, content_item, user, new_status, comment=""):
         ContentPermission.require_status_change(
             membership=membership, content_item=content_item, new_status=new_status,
+        )
+
+        ContentApprovalService.validate_manual_status_transition(
+            workspace=membership.workspace, content_item=content_item, new_status=new_status,
         )
 
         previous_status = content_item.status
@@ -377,7 +450,7 @@ class ContentService:
     @classmethod
     @transaction.atomic
     def change_status(cls, *, workspace_id, content_id, user, new_status, comment=""):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        membership = get_mutation_membership(workspace_id=workspace_id, user=user)
 
         content_item = cls.get_content_item(
             workspace=membership.workspace, content_id=content_id, lock=True,
@@ -391,7 +464,7 @@ class ContentService:
     @classmethod
     @transaction.atomic
     def archive(cls, *, workspace_id, content_id, user):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        membership = get_mutation_membership(workspace_id=workspace_id, user=user)
         ContentPermission.require_management(membership=membership)
 
         content_item = cls.get_content_item(
@@ -400,6 +473,9 @@ class ContentService:
         )
 
         if content_item.is_archived:
+            ContentApprovalService.handle_content_archived(
+                workspace=membership.workspace, content_item=content_item, user=user,
+            )
             return content_item
 
         ContentPermission.require_active_content(membership=membership, content_item=content_item,)
@@ -411,6 +487,10 @@ class ContentService:
         content_item.save(update_fields=[
             "is_archived", "archived_at", "updated_by", "updated_at",
         ])
+
+        ContentApprovalService.handle_content_archived(
+            workspace=membership.workspace, content_item=content_item, user=user,
+        )
 
         return content_item
 
@@ -436,7 +516,7 @@ class ContentService:
     @classmethod
     @transaction.atomic
     def duplicate(cls, *, workspace_id, content_id, user, title=None):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        membership = get_mutation_membership(workspace_id=workspace_id, user=user)
         ContentPermission.require_management(membership=membership)
 
         original = cls.get_content_item(
@@ -504,7 +584,7 @@ class ContentDefinitionService:
     @classmethod
     @transaction.atomic
     def create(cls, *, workspace_id, user, definition_type, data):
-        membership = ContentPermission.get_membership(workspace_id=workspace_id, user=user)
+        membership = get_mutation_membership(workspace_id=workspace_id, user=user)
         ContentPermission.require_management(membership=membership)
 
         model = cls.get_model(definition_type=definition_type)
@@ -529,7 +609,7 @@ class ContentDefinitionService:
     @classmethod
     @transaction.atomic
     def update(cls, *, workspace_id, user, definition_type, definition_id, data):
-        membership = ContentPermission.get_membership(workspace_id=workspace_id, user=user)
+        membership = get_mutation_membership(workspace_id=workspace_id, user=user)
         ContentPermission.require_management(membership=membership)
 
         definition = cls.get_definition(
@@ -560,6 +640,19 @@ class ContentDefinitionService:
         if not update_fields:
             return definition
 
+        # Names and codes are part of frozen approval snapshots.
+        from campaignflow.approvals.models import ApprovalRequest
+
+        reference_field = "platform_id" if definition_type == "platform" else "content_format_id"
+        if ApprovalRequest.objects.filter(
+            workspace=membership.workspace,
+            content_item__campaign__workspace=membership.workspace,
+            **{f"content_item__{reference_field}": definition.id},
+        ).exists():
+            raise ValidationError({
+                "definition": "Definitions referenced by approval-managed content cannot be modified. Create a new definition instead.",
+            })
+
         validate_content_model(definition)
 
         try:
@@ -573,7 +666,7 @@ class ContentDefinitionService:
     @classmethod
     @transaction.atomic
     def delete(cls, *, workspace_id, user, definition_type, definition_id):
-        membership = ContentPermission.get_membership(workspace_id=workspace_id, user=user)
+        membership = get_mutation_membership(workspace_id=workspace_id, user=user)
         ContentPermission.require_management(membership=membership)
 
         definition = cls.get_definition(
@@ -772,7 +865,7 @@ class ContentCalendarService:
     @classmethod
     @transaction.atomic
     def reschedule(cls, *, workspace_id, content_id, user, publication_at):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        membership = get_mutation_membership(workspace_id=workspace_id, user=user)
         ContentPermission.require_management(membership=membership)
 
         content_item = ContentService.get_content_item(
@@ -789,7 +882,7 @@ class ContentCalendarService:
     @classmethod
     @transaction.atomic
     def bulk_reschedule(cls, *, workspace_id, user, items):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        membership = get_mutation_membership(workspace_id=workspace_id, user=user)
         ContentPermission.require_management(membership=membership)
 
         if not items:
@@ -804,6 +897,8 @@ class ContentCalendarService:
 
         if len(content_ids) != len(set(content_ids)):
             raise ValidationError({"items": "Duplicate content IDs are not allowed."})
+
+        lock_content_campaigns(workspace=membership.workspace, content_ids=content_ids)
 
         content_items = ContentCalendarSelector.get_locked_content_items(
             workspace=membership.workspace, content_ids=content_ids,
@@ -996,7 +1091,7 @@ class PostingPlanService:
     @classmethod
     @transaction.atomic
     def update(cls, *, workspace_id, content_id, user, data):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        membership = get_mutation_membership(workspace_id=workspace_id, user=user)
 
         content_item = ContentService.get_content_item(
             workspace=membership.workspace, content_id=content_id, lock=True,
@@ -1023,7 +1118,7 @@ class PostingPlanService:
     @classmethod
     @transaction.atomic
     def bulk_update(cls, *, workspace_id, user, items):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        membership = get_mutation_membership(workspace_id=workspace_id, user=user)
 
         cls.validate_bulk_items(items=items)
 
@@ -1033,6 +1128,8 @@ class PostingPlanService:
             raise ValidationError({
                 "items": "Duplicate content IDs are not allowed.",
             })
+
+        lock_content_campaigns(workspace=membership.workspace, content_ids=content_ids)
 
         locked_items = ContentCalendarSelector.get_locked_content_items(
             workspace=membership.workspace, content_ids=content_ids,
@@ -1074,15 +1171,17 @@ class PostingPlanService:
     @classmethod
     @transaction.atomic
     def bulk_create(cls, *, workspace_id, user, items):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        membership = get_mutation_membership(workspace_id=workspace_id, user=user)
 
         ContentPermission.require_management(membership=membership)
 
         cls.validate_bulk_items(items=items)
 
         campaign_ids = {item["campaign_id"] for item in items}
-        campaigns = ContentSelector.get_campaigns_by_ids(workspace=membership.workspace, campaign_ids=campaign_ids)
-        if set(campaigns) != campaign_ids:
+        campaigns = lock_content_campaigns(
+            workspace=membership.workspace, campaign_ids=campaign_ids,
+        )
+        if set(campaigns) != campaign_ids or any(c.is_archived for c in campaigns.values()):
             raise NotFound("Campaign not found.")
 
         references = ContentService.load_references(workspace=membership.workspace, items=items)
@@ -1110,7 +1209,7 @@ class PostingPlanService:
     @classmethod
     @transaction.atomic
     def duplicate(cls, *, workspace_id, content_id, user, data=None):
-        membership = cls.get_membership(workspace_id=workspace_id, user=user)
+        membership = get_mutation_membership(workspace_id=workspace_id, user=user)
 
         ContentPermission.require_management(membership=membership)
 
@@ -1129,18 +1228,19 @@ class PostingPlanService:
                 for field in sorted(unknown_fields)
             })
 
+        destination_id = data.pop("campaign_id", None)
+        campaigns = lock_content_campaigns(
+            workspace=membership.workspace, content_ids=[content_id],
+            campaign_ids=[destination_id] if destination_id is not None else [],
+        )
         original = ContentService.get_content_item(
             workspace=membership.workspace, content_id=content_id, lock=True,
         )
 
-        campaign_id = data.pop("campaign_id", original.campaign_id)
-
-        if campaign_id == original.campaign_id:
-            campaign = original.campaign
-        else:
-            campaign = ContentService.get_campaign(
-                workspace=membership.workspace, campaign_id=campaign_id,
-            )
+        campaign_id = destination_id or original.campaign_id
+        campaign = campaigns.get(campaign_id)
+        if campaign is None or campaign.is_archived:
+            raise NotFound("Campaign not found.")
 
         duplicate = ContentService._duplicate_content(
             membership=membership, original=original,
