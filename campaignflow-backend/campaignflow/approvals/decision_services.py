@@ -1,3 +1,5 @@
+import structlog
+
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
 from django.utils import timezone
@@ -41,6 +43,9 @@ from campaignflow.approvals.snapshots import ApprovalSnapshotService
 from campaignflow.approvals.request_services import ApprovalRequestService
 from campaignflow.approvals.lifecycle_services import ApprovalLifecycleService
 from campaignflow.organization.selectors import WorkspaceSelector
+
+
+logger = structlog.get_logger(__name__)
 
 
 class ApprovalDecisionService:
@@ -249,6 +254,13 @@ class ApprovalDecisionService:
 
     @staticmethod
     def validate_current_target(*, workspace, approval_request, target):
+        # The snapshot service owns freshness for both target types.
+        # Reject unsupported targets explicitly before dispatch.
+        if approval_request.target_type not in (
+            ApprovalTargetType.CONTENT, ApprovalTargetType.DOCUMENT,
+        ):
+            raise ValidationError({"target_type": "Unsupported approval target type."})
+
         ApprovalSnapshotService.require_current_target(
             workspace=workspace,
             approval_request=approval_request,
@@ -472,6 +484,18 @@ class ApprovalDecisionService:
             ContentApprovalService.sync_request_status(
                 workspace=workspace, content_item=target, approval_request=approval_request, user=user,
             )
+
+        event = {
+            "workspace_id": str(workspace.pk),
+            "request_id": str(approval_request.pk),
+            "stage_id": str(stage.pk),
+            "reviewer_id": str(reviewer.pk),
+            "decision_id": str(approval_decision.pk),
+            "decided_by_id": str(user.pk),
+            "decision": str(decision),
+            "request_status": str(approval_request.status),
+        }
+        transaction.on_commit(lambda: logger.info("approval_decision_recorded", **event))
 
         return cls._build_result(
             workspace=workspace,

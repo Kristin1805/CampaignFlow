@@ -294,6 +294,12 @@ class ContentListFilterSerializer(StrictSerializer):
 
 
 class ContentOutputSerializer(serializers.ModelSerializer):
+    approval_revision = serializers.IntegerField(read_only=True)
+    has_active_approval = serializers.BooleanField(read_only=True, allow_null=True, default=None)
+    latest_approval_id = serializers.UUIDField(read_only=True, allow_null=True, default=None)
+    latest_approval_status = serializers.CharField(read_only=True, allow_null=True, default=None)
+    latest_approval_revision = serializers.IntegerField(read_only=True, allow_null=True, default=None)
+
     campaign_id = serializers.UUIDField(read_only=True)
     campaign_name = serializers.CharField(
         source="campaign.name", read_only=True,
@@ -323,6 +329,8 @@ class ContentOutputSerializer(serializers.ModelSerializer):
             "assignee_id", "assignee", "related_task_id", "status",
             "publication_at", "published_at", "created_by", "updated_by",
             "is_archived", "archived_at", "created_at", "updated_at",
+            "approval_revision", "has_active_approval", "latest_approval_id",
+            "latest_approval_status", "latest_approval_revision",
         )
         read_only_fields = fields
 

@@ -881,8 +881,13 @@ class DocumentApprovalPermission(WorkspaceDocumentPermission):
         ):
             return False
 
-        if document.campaign.client.is_archived:
-            return False
+        campaign = document.campaign
+        if campaign.client_id is not None:
+            if (
+                campaign.client.workspace_id != membership.workspace_id
+                or campaign.client.is_archived
+            ):
+                return False
 
         if document.status not in DOCUMENT_EDITABLE_STATUSES:
             return False

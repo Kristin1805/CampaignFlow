@@ -1,3 +1,5 @@
+import structlog
+
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
 from django.utils import timezone
@@ -54,6 +56,9 @@ from campaignflow.campaigns.models import Campaign
 from campaignflow.content.models import ContentItem
 from campaignflow.documents.models import Document
 from campaignflow.documents.versioning import DocumentVersionService
+
+
+logger = structlog.get_logger(__name__)
 
 
 class ApprovalRequestService:
@@ -446,8 +451,7 @@ class ApprovalRequestService:
             if has_client_stages:
                 raise ValidationError({
                     "workflow_id": (
-                        "Client document approvals are unavailable until "
-                        "document client visibility is configured."
+                        "Document approval workflows support internal stages only."
                     ),
                 })
 
@@ -532,7 +536,7 @@ class ApprovalRequestService:
             })
 
     @staticmethod
-    def validate_resubmission_snapshot(*, previous_request, snapshot_data):
+    def validate_resubmission_snapshot(*, workspace, target, previous_request, snapshot_data):
         if previous_request is None:
             return
 
@@ -543,6 +547,18 @@ class ApprovalRequestService:
             content_snapshot_hash=snapshot_data.get("content_snapshot_hash"),
             document_version_id=document_version.id if document_version is not None else None,
         )
+
+        if (
+            previous_request.target_type == ApprovalTargetType.DOCUMENT
+            and previous_request.status == ApprovalRequestStatus.CHANGES_REQUESTED
+            and DocumentVersionService.is_approval_version_current(
+                workspace=workspace, document=target,
+                version_id=previous_request.document_version_id,
+            )
+        ):
+            raise ValidationError({
+                "document_version_id": "Make a material document change before resubmission; a checkpoint is not enough.",
+            })
 
     @staticmethod
     def capture_target_snapshot(*, workspace, target_type, target, document_version_id=None):
@@ -839,6 +855,18 @@ class ApprovalRequestService:
             previous_request_id=validated_data.get("previous_request_id"),
         )
 
+        if previous_request is None:
+            latest = ApprovalRequestSelector.get_latest_for_target(
+                workspace_id=workspace.pk,
+                target_type=target_type,
+                target_id=target.pk,
+                include_archived=True,
+            )
+            if latest is not None and latest.status == ApprovalRequestStatus.CHANGES_REQUESTED:
+                previous_request = cls.get_previous_request(
+                    workspace=workspace, previous_request_id=latest.pk,
+                )
+
         cls.validate_previous_request(
             workspace=workspace,
             campaign=campaign,
@@ -854,6 +882,15 @@ class ApprovalRequestService:
                 target=target,
                 workflow=workflow,
                 user=user,
+            )
+
+        if target_type == ApprovalTargetType.DOCUMENT:
+            from campaignflow.documents.approval_services import DocumentApprovalService
+
+            DocumentApprovalService.validate_submission(
+                workspace=workspace, document=target, membership=membership,
+                user=user, version_id=validated_data.get("document_version_id"),
+                resubmit=previous_request is not None,
             )
 
         runtime_configuration = cls.build_runtime_configuration(
@@ -876,6 +913,8 @@ class ApprovalRequestService:
         )
 
         cls.validate_resubmission_snapshot(
+            workspace=workspace,
+            target=target,
             previous_request=previous_request,
             snapshot_data=snapshot_data,
         )
@@ -902,6 +941,16 @@ class ApprovalRequestService:
             ContentApprovalService.handle_submission(
                 workspace=workspace, content_item=target, approval_request=approval_request, user=user,
             )
+
+        event = {
+            "workspace_id": str(workspace.pk),
+            "request_id": str(approval_request.pk),
+            "workflow_id": str(workflow.pk),
+            "target_type": str(target_type),
+            "target_id": str(target.pk),
+            "requested_by_id": str(user.pk),
+        }
+        transaction.on_commit(lambda: logger.info("approval_request_submitted", **event))
 
         return cls.get_request_details(
             workspace=workspace,

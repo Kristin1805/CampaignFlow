@@ -561,9 +561,6 @@ class ApprovalRequestValidator:
             if document_id is None:
                 errors["document_id"] = "A document is required."
 
-            if document_version_id is None:
-                errors["document_version_id"] = "A document version is required."
-
             if content_item_id is not None:
                 errors["content_item_id"] = "This field is not allowed for document approvals."
 
@@ -1053,13 +1050,16 @@ class ApprovalSnapshotValidator:
 
 class ApprovalFreshnessValidator:
     @staticmethod
-    def is_content_current(request, current_snapshot):
+    def is_content_current(request, current_snapshot, *, current_revision=None):
         if request.target_type != ApprovalTargetType.CONTENT:
             raise ValidationError({"target_type": "This is not a content approval request."})
 
         ApprovalSnapshotValidator.validate_schema_version(
             request.content_snapshot_schema_version,
         )
+
+        if current_revision is None or request.content_revision != current_revision:
+            return False
 
         return ApprovalSnapshotValidator.matches_snapshot(
             current_snapshot, request.content_snapshot_hash,
@@ -1077,8 +1077,8 @@ class ApprovalFreshnessValidator:
         return request.document_version_id == current_document_version_id
 
     @classmethod
-    def validate_current_content(cls, request, current_snapshot):
-        if not cls.is_content_current(request, current_snapshot):
+    def validate_current_content(cls, request, current_snapshot, *, current_revision=None):
+        if not cls.is_content_current(request, current_snapshot, current_revision=current_revision):
             raise ValidationError({
                 "content_item_id": "The submitted content is outdated. A new approval request is required.",
             })

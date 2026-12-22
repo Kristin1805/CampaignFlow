@@ -56,14 +56,10 @@ from campaignflow.campaigns.models import Campaign
 
 def sync_document_approval(*, workspace, document, user, previous_version):
     document.refresh_from_db()
-    if document.latest_version == previous_version:
-        return
-    if document.is_archived:
+    # Version persistence already synchronizes all material mutations.
+    # An idempotent archive still needs to close any pre-existing request.
+    if document.is_archived and document.latest_version == previous_version:
         DocumentApprovalService.handle_document_archived(
-            workspace=workspace, document=document, user=user,
-        )
-    else:
-        DocumentApprovalService.handle_document_mutation(
             workspace=workspace, document=document, user=user,
         )
 
@@ -680,12 +676,17 @@ class DocumentService:
         campaign = Campaign.objects.filter(pk=campaign_id, workspace=workspace, is_archived=False).first()
         if campaign is None:
             raise NotFound("Campaign not found.")
-        # Resolve the client model from the existing Campaign relation.
-        client_model = Campaign._meta.get_field("client").remote_field.model
-        client = client_model.objects.select_for_update().filter(pk=campaign.client_id, is_archived=False).first()
-        if client is None:
-            raise NotFound("Client not found.")
-        campaign = Campaign.objects.select_for_update().filter(pk=campaign_id, workspace=workspace, client_id=client.pk, is_archived=False).first()
+        client_id = campaign.client_id
+        if client_id is not None:
+            client_model = Campaign._meta.get_field("client").remote_field.model
+            client = client_model.objects.select_for_update().filter(
+                pk=client_id, workspace_id=workspace.pk, is_archived=False,
+            ).first()
+            if client is None:
+                raise NotFound("Client not found.")
+        campaign = Campaign.objects.select_for_update().filter(
+            pk=campaign_id, workspace=workspace, client_id=client_id, is_archived=False,
+        ).first()
         if campaign is None:
             raise NotFound("Campaign not found.")
         return campaign

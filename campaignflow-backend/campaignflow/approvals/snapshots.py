@@ -446,6 +446,7 @@ class ContentApprovalSnapshotService:
             "content_snapshot": snapshot,
             "content_snapshot_hash": snapshot_hash,
             "content_snapshot_schema_version": APPROVAL_CONTENT_SNAPSHOT_SCHEMA_VERSION,
+            "content_revision": content_item.approval_revision,
         }
 
     @classmethod
@@ -562,6 +563,14 @@ class ContentApprovalSnapshotService:
         if content_item.campaign.client_id is not None and content_item.campaign.client.is_archived:
             return True
 
+        # No guessing/backfilling of historical revisions. Legacy approvals
+        # remain readable but cannot authorize a current content revision.
+        if (
+            approval_request.content_revision is None
+            or approval_request.content_revision != content_item.approval_revision
+        ):
+            return True
+
         current_hash = cls.get_current_hash(
             workspace=workspace, content_item=content_item,
         )
@@ -656,7 +665,7 @@ class DocumentApprovalSnapshotService:
                 })
 
     @classmethod
-    def get_version(cls, *, workspace, document, version_id):
+    def get_version(cls, *, workspace, document, version_id, include_archived_campaign=False):
         cls.validate_scope(
             workspace=workspace, document=document,
             include_archived=True,
@@ -666,6 +675,7 @@ class DocumentApprovalSnapshotService:
             workspace=workspace,
             document_id=document.id,
             version_id=version_id,
+            include_archived_campaign=include_archived_campaign,
         )
 
         if version is None or version.document_id != document.id:
@@ -736,6 +746,7 @@ class DocumentApprovalSnapshotService:
             "content_snapshot": None,
             "content_snapshot_hash": "",
             "content_snapshot_schema_version": None,
+            "content_revision": None,
         }
 
     @classmethod
@@ -760,10 +771,17 @@ class DocumentApprovalSnapshotService:
             include_archived=True,
         )
 
+        if (
+            document.campaign_id != approval_request.campaign_id
+            or document.campaign.client_id != approval_request.client_id
+        ):
+            raise ValidationError({"document": "Document approval scope does not match the submitted target."})
+
         version = cls.get_version(
             workspace=workspace,
             document=document,
             version_id=approval_request.document_version_id,
+            include_archived_campaign=True,
         )
 
         if version.document_id != approval_request.document_id:
@@ -784,6 +802,7 @@ class DocumentApprovalSnapshotService:
             workspace=workspace,
             document_id=approval_request.document_id,
             version_id=version.id,
+            include_archived_campaign=True,
         )
 
     @classmethod

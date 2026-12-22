@@ -67,6 +67,8 @@ class ContentItem(models.Model):
     hashtags = models.JSONField(default=list, blank=True)
     internal_notes = models.TextField(blank=True, default="")
 
+    approval_revision = models.PositiveBigIntegerField(default=1, editable=False)
+
     publication_at = models.DateTimeField(null=True, blank=True)
     published_at = models.DateTimeField(null=True, blank=True)
     status = models.CharField(max_length=30, choices=ContentStatus.choices, default=ContentStatus.DRAFT)
@@ -126,6 +128,10 @@ class ContentItem(models.Model):
                     | models.Q(is_archived=False, archived_at__isnull=True)
                 ),
                 name="content_archive_consistency",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(approval_revision__gte=1),
+                name="content_approval_revision_positive",
             ),
         ]
 

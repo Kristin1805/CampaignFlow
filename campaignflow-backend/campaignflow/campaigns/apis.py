@@ -103,16 +103,12 @@ class CampaignDetailApi(CampaignBaseApi):
     def patch(self, request, workspace_id, campaign_id, *args, **kwargs):
         membership = self.get_management_membership(request=request, workspace_id=workspace_id)
         data = self.validate_input(request=request, serializer_class=CampaignUpdateInputSerializer, partial=True)
-
-        campaign = CampaignService.update_campaign(workspace=membership.workspace, campaign_id=campaign_id, data=data)
-
+        campaign = CampaignService.update_campaign(workspace=membership.workspace, campaign_id=campaign_id, user=request.user, data=data)
         return self.serialize_campaign(campaign)
 
     def delete(self, request, workspace_id, campaign_id, *args, **kwargs):
         membership = self.get_admin_membership(request=request, workspace_id=workspace_id)
-
-        CampaignService.archive_campaign(workspace=membership.workspace, campaign_id=campaign_id)
-
+        CampaignService.archive_campaign(workspace=membership.workspace, campaign_id=campaign_id, user=request.user)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -120,7 +116,5 @@ class CampaignStatusApi(CampaignBaseApi):
     def patch(self, request, workspace_id, campaign_id, *args, **kwargs):
         membership = self.get_management_membership(request=request, workspace_id=workspace_id)
         data = self.validate_input(request=request, serializer_class=CampaignStatusInputSerializer)
-
-        campaign = CampaignService.change_status(workspace=membership.workspace, campaign_id=campaign_id, new_status=data["status"])
-
+        campaign = CampaignService.change_status(workspace=membership.workspace, campaign_id=campaign_id, user=request.user, new_status=data["status"])
         return self.serialize_campaign(campaign)

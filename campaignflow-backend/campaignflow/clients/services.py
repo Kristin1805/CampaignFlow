@@ -5,6 +5,7 @@ from django.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, ValidationError
 
+from campaignflow.organization.selectors import WorkspaceSelector
 from .models import Client
 from .selectors import ClientSelector
 from .permissions import ClientPermission
@@ -15,10 +16,18 @@ class ClientService:
     UPDATE_FIELDS = frozenset({"name", "description"})
 
     @staticmethod
+    def get_locked_workspace(*, workspace):
+        locked = WorkspaceSelector.get_for_update(workspace_id=workspace.pk)
+        if locked is None:
+            raise NotFound("Workspace not found.")
+        return locked
+
+    @staticmethod
     def validate_fields(*, data, allowed_fields):
         if not isinstance(data, Mapping):
             raise ValidationError("Client data must be an object.")
-
+        if any(not isinstance(field, str) for field in data):
+            raise ValidationError({"fields": "Field names must be strings."})
         unsupported_fields = set(data) - allowed_fields
 
         if unsupported_fields:
@@ -46,9 +55,19 @@ class ClientService:
 
         return client
 
+    @staticmethod
+    def validate_archive(*, workspace, client):
+        from campaignflow.approvals.models import ApprovalRequest
+        from campaignflow.approvals.constants import APPROVAL_REQUEST_ACTIVE_STATUSES
+        if client.campaigns.filter(is_archived=False).exists():
+            raise ValidationError("Archive active campaigns before archiving this client.")
+        if ApprovalRequest.objects.filter(workspace_id=workspace.pk, client_id=client.pk, status__in=APPROVAL_REQUEST_ACTIVE_STATUSES).exists():
+            raise ValidationError("Resolve active approval requests before archiving this client.")
+
     @classmethod
     @transaction.atomic
     def create(cls, *, workspace, user, data):
+        workspace = cls.get_locked_workspace(workspace=workspace)
         cls.require_management(workspace=workspace, user=user)
         cls.validate_fields(data=data, allowed_fields=cls.CREATE_FIELDS)
 
@@ -62,6 +81,7 @@ class ClientService:
     @classmethod
     @transaction.atomic
     def update(cls, *, workspace, user, client_id, data):
+        workspace = cls.get_locked_workspace(workspace=workspace)
         cls.require_management(workspace=workspace, user=user)
         cls.validate_fields(data=data, allowed_fields=cls.UPDATE_FIELDS)
 
@@ -84,19 +104,17 @@ class ClientService:
     @classmethod
     @transaction.atomic
     def set_archived(cls, *, workspace, user, client_id, archived):
+        workspace = cls.get_locked_workspace(workspace=workspace)
         cls.require_management(workspace=workspace, user=user)
 
         if not isinstance(archived, bool):
             raise ValidationError({"archived": "Must be a boolean."})
 
         client = cls.get_locked_client(workspace=workspace, client_id=client_id, include_archived=True)
-
+        if archived:
+            cls.validate_archive(workspace=workspace, client=client)
         if client.is_archived == archived:
             return client
-
-        if archived and client.campaigns.filter(is_archived=False).exists():
-            raise ValidationError("Archive active campaigns before archiving this client.")
-
         client.is_archived = archived
         client.archived_at = timezone.now() if archived else None
 

@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 from django.core.exceptions import ValidationError as DjangoValidationError, ObjectDoesNotExist
 from django.db import transaction, IntegrityError
+from django.db.models.deletion import ProtectedError
 from django.utils import timezone
 from rest_framework.exceptions import (PermissionDenied, ValidationError as DRFValidationError, NotFound, )
 
@@ -101,6 +102,8 @@ class WorkspaceMemberService:
         if member.role == role:
             return member
 
+        self.validate_approval_role_change(member=member, role=role)
+
         member.role = role
         validate_workspace_model(member)
         member.save(update_fields=["role"])
@@ -118,7 +121,50 @@ class WorkspaceMemberService:
         if member.role == WorkspaceMember.Role.ADMIN:
             self._ensure_another_admin(member=member)
 
-        member.delete()
+        try:
+            with transaction.atomic():
+                member.delete()
+        except ProtectedError as exc:
+            raise DRFValidationError({
+                "member": "This member cannot be removed because protected records reference them."
+            }) from exc
+
+    def validate_approval_role_change(self, *, member, role):
+        from campaignflow.approvals.models import (
+            ApprovalRequestReviewer, ApprovalWorkflowStageReviewer,
+            ClientReviewerAccess, TaskApproval,
+        )
+        from campaignflow.approvals.constants import (
+            APPROVAL_REQUEST_ACTIVE_STATUSES, APPROVAL_REVIEWER_ACTIVE_STATUSES,
+        )
+        from campaignflow.approvals.models import ApprovalStatus
+
+        was_guest = member.role == WorkspaceMember.Role.GUEST
+        will_be_guest = role == WorkspaceMember.Role.GUEST
+        if was_guest == will_be_guest:
+            return
+
+        workspace_id = self.workspace.id
+        has_runtime_assignments = ApprovalRequestReviewer.objects.filter(
+            member=member, stage__request__workspace_id=workspace_id,
+            stage__request__status__in=APPROVAL_REQUEST_ACTIVE_STATUSES,
+            status__in=APPROVAL_REVIEWER_ACTIVE_STATUSES,
+        ).exists()
+        has_workflow_assignments = ApprovalWorkflowStageReviewer.objects.filter(
+            member=member, stage__workflow__workspace_id=workspace_id,
+        ).exists()
+        has_client_access = ClientReviewerAccess.objects.filter(
+            member=member, client__workspace_id=workspace_id, is_active=True,
+        ).exists()
+        has_task_assignments = TaskApproval.objects.filter(
+            reviewer=member, task__campaign__workspace_id=workspace_id,
+            status=ApprovalStatus.PENDING,
+        ).exists()
+        if any((has_runtime_assignments, has_workflow_assignments,
+                has_client_access, has_task_assignments)):
+            raise DRFValidationError({
+                "role": "Resolve approval assignments and revoke active client access before changing reviewer type."
+            })
 
     def _ensure_another_admin(self, *, member: WorkspaceMember) -> None:
         has_another_admin = WorkspaceMemberSelector.has_other_admin(workspace=self.workspace, member_id=member.id)

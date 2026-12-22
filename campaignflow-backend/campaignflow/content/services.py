@@ -14,7 +14,7 @@ from campaignflow.content.constants import (
     DEFAULT_CONTENT_PLATFORMS, DEFAULT_CONTENT_FORMATS,
     CONTENT_STATUS_TRANSITIONS, EDITABLE_CONTENT_STATUSES,
     PUBLICATION_DATE_REQUIRED_STATUSES, MAX_BULK_RESCHEDULE_ITEMS,
-    MAX_POSTING_PLAN_BULK_ITEMS,
+    MAX_POSTING_PLAN_BULK_ITEMS, CONTENT_APPROVAL_SNAPSHOT_FIELDS,
 )
 from campaignflow.content.enums import ContentStatus, CalendarView
 from campaignflow.content.exceptions import PostingPlanConflict
@@ -48,13 +48,36 @@ def get_mutation_membership(*, workspace_id, user):
     return ContentPermission.get_membership(workspace_id=workspace_id, user=user)
 
 
-def lock_content_campaigns(*, workspace, content_ids):
-    campaign_ids = ContentItem.objects.filter(
+def lock_content_campaigns(*, workspace, content_ids=(), campaign_ids=()):
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError("Content mutations require an atomic transaction.")
+
+    ids = set(campaign_ids)
+    ids.update(ContentItem.objects.filter(
         campaign__workspace=workspace, id__in=content_ids,
-    ).values_list("campaign_id", flat=True)
-    list(Campaign.objects.select_for_update().filter(
-        workspace=workspace, id__in=campaign_ids,
-    ).order_by("id").values_list("id", flat=True))
+    ).values_list("campaign_id", flat=True))
+
+    references = dict(Campaign.objects.filter(
+        workspace=workspace, id__in=ids,
+    ).values_list("id", "client_id"))
+
+    if set(references) != ids:
+        raise NotFound("Campaign not found.")
+
+    client_ids = {value for value in references.values() if value is not None}
+    client_model = Campaign._meta.get_field("client").remote_field.model
+    clients = list(client_model.objects.filter(
+        workspace=workspace, id__in=client_ids,
+    ).order_by("id").select_for_update(of=("self",)).values_list("id", flat=True))
+    if set(clients) != client_ids:
+        raise NotFound("Client not found.")
+
+    campaigns = list(Campaign.objects.filter(
+        workspace=workspace, id__in=ids,
+    ).order_by("id").select_for_update(of=("self",)))
+    if {campaign.id: campaign.client_id for campaign in campaigns} != references:
+        raise ValidationError({"campaign": "Campaign scope has changed. Please retry."})
+    return {campaign.id: campaign for campaign in campaigns}
 
 
 class ContentDefaultsService:
@@ -247,7 +270,17 @@ class ContentService:
     def _create_content(cls, *, membership, campaign, user, data, references=None):
         ContentPermission.require_management(membership=membership)
 
-        if campaign.workspace_id != membership.workspace_id or campaign.is_archived:
+        if (
+            campaign.workspace_id != membership.workspace_id
+            or campaign.is_archived
+            or (
+                campaign.client_id is not None
+                and (
+                    campaign.client.workspace_id != membership.workspace_id
+                    or campaign.client.is_archived
+                )
+            )
+        ):
             raise NotFound("Campaign not found.")
 
         data = dict(data)
@@ -296,10 +329,10 @@ class ContentService:
         membership = get_mutation_membership(workspace_id=workspace_id, user=user)
         ContentPermission.require_management(membership=membership)
 
-        campaign = Campaign.objects.select_for_update().filter(
-            workspace=membership.workspace, pk=campaign_id, is_archived=False,
-        ).first()
-        if campaign is None:
+        campaign = lock_content_campaigns(
+            workspace=membership.workspace, campaign_ids=[campaign_id],
+        ).get(campaign_id)
+        if campaign is None or campaign.is_archived:
             raise NotFound("Campaign not found.")
 
         return cls._create_content(membership=membership, campaign=campaign, user=user, data=data,)
@@ -343,6 +376,12 @@ class ContentService:
         content_item.updated_by = user
 
         validate_content_model(content_item)
+        # Every material edit advances identity, including an edit back to
+        # previously approved text. Operational changes do not.
+        if set(update_fields) & CONTENT_APPROVAL_SNAPSHOT_FIELDS:
+            content_item.approval_revision += 1
+            update_fields.append("approval_revision")
+
         content_item.save(update_fields=[*update_fields, "updated_by", "updated_at"])
 
         ContentApprovalService.handle_content_mutation(
@@ -1139,10 +1178,10 @@ class PostingPlanService:
         cls.validate_bulk_items(items=items)
 
         campaign_ids = {item["campaign_id"] for item in items}
-        campaigns = {campaign.id: campaign for campaign in Campaign.objects.select_for_update().filter(
-            workspace=membership.workspace, id__in=campaign_ids, is_archived=False,
-        ).order_by("id")}
-        if set(campaigns) != campaign_ids:
+        campaigns = lock_content_campaigns(
+            workspace=membership.workspace, campaign_ids=campaign_ids,
+        )
+        if set(campaigns) != campaign_ids or any(c.is_archived for c in campaigns.values()):
             raise NotFound("Campaign not found.")
 
         references = ContentService.load_references(workspace=membership.workspace, items=items)
@@ -1189,18 +1228,19 @@ class PostingPlanService:
                 for field in sorted(unknown_fields)
             })
 
+        destination_id = data.pop("campaign_id", None)
+        campaigns = lock_content_campaigns(
+            workspace=membership.workspace, content_ids=[content_id],
+            campaign_ids=[destination_id] if destination_id is not None else [],
+        )
         original = ContentService.get_content_item(
             workspace=membership.workspace, content_id=content_id, lock=True,
         )
 
-        campaign_id = data.pop("campaign_id", original.campaign_id)
-
-        if campaign_id == original.campaign_id:
-            campaign = original.campaign
-        else:
-            campaign = ContentService.get_campaign(
-                workspace=membership.workspace, campaign_id=campaign_id,
-            )
+        campaign_id = destination_id or original.campaign_id
+        campaign = campaigns.get(campaign_id)
+        if campaign is None or campaign.is_archived:
+            raise NotFound("Campaign not found.")
 
         duplicate = ContentService._duplicate_content(
             membership=membership, original=original,

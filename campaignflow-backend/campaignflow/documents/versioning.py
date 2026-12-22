@@ -13,6 +13,9 @@ from campaignflow.documents.models import DocumentVersion, DocumentVersionChange
 from campaignflow.documents.selectors import DocumentSelector, DocumentVersionSelector
 from campaignflow.documents.snapshots import DocumentSnapshotService
 from campaignflow.documents.validators import DocumentVersionValidator, validate_json_size
+from campaignflow.campaigns.selectors import CampaignSelector
+from campaignflow.clients.selectors import ClientSelector
+from campaignflow.organization.selectors import WorkspaceSelector
 
 
 logger = logging.getLogger(__name__)
@@ -25,9 +28,34 @@ class DocumentVersionService:
     def lock_document(*, workspace, document_id):
         if not transaction.get_connection().in_atomic_block:
             raise RuntimeError('Version writes require an atomic transaction.')
-        document = DocumentSelector.get_by_id(workspace=workspace, document_id=document_id, include_archived=True, lock=True)
-        if document is None:
+        # Also protect direct versioning calls, not just DocumentService.
+        # All callers that already hold these locks may reacquire them.
+        if WorkspaceSelector.get_for_update(workspace_id=workspace.pk) is None:
+            raise NotFound('Workspace not found.')
+        from campaignflow.documents.models import Document
+        scope = Document.objects.filter(
+            pk=document_id, campaign__workspace_id=workspace.pk,
+        ).values('campaign_id', 'campaign__client_id').first()
+        if scope is None:
             raise NotFound('Document not found.')
+        client_id = scope['campaign__client_id']
+        if client_id is not None:
+            if ClientSelector.get_for_update(
+                workspace=workspace, client_id=client_id,
+            ) is None:
+                raise NotFound('Document not found.')
+        campaign = CampaignSelector.get_for_update(
+            workspace=workspace, campaign_id=scope['campaign_id'],
+        )
+        if campaign is None or campaign.client_id != client_id:
+            raise NotFound('Document not found.')
+        document = DocumentSelector.get_by_id(
+            workspace=workspace, document_id=document_id,
+            include_archived=True, lock=True,
+        )
+        if document is None or document.campaign_id != campaign.pk:
+            raise NotFound('Document not found.')
+        document.campaign = campaign
         return document
 
     @staticmethod
@@ -57,7 +85,8 @@ class DocumentVersionService:
         if (document.campaign.workspace_id != workspace.pk
                 or document.is_archived or document.campaign.is_archived
                 or (document.campaign.client_id is not None
-                    and document.campaign.client.is_archived) or not version_id):
+                    and (document.campaign.client.workspace_id != workspace.pk
+                         or document.campaign.client.is_archived)) or not version_id):
             return False
         versions = DocumentVersionSelector.get_base_queryset(
             workspace=workspace, document_id=document.pk,
@@ -102,22 +131,39 @@ class DocumentVersionService:
         return result
 
     @classmethod
-    def reconstruct(cls, *, workspace, document_id, version_id):
-        target = DocumentVersionSelector.get_version(workspace=workspace, document_id=document_id, version_id=version_id)
+    def reconstruct(cls, *, workspace, document_id, version_id, include_archived_campaign=False):
+        # Explicit opt-in for authorized historical approval reads only.
+        target = DocumentVersionSelector.get_version(
+            workspace=workspace, document_id=document_id, version_id=version_id,
+            include_archived_campaign=include_archived_campaign,
+        )
         cls.check_schema(target)
-        base = DocumentVersionSelector.get_nearest_snapshot(workspace=workspace, document_id=document_id, version_number=target.version_number)
+        base = DocumentVersionSelector.get_nearest_snapshot(
+            workspace=workspace, document_id=document_id, version_number=target.version_number,
+            include_archived_campaign=include_archived_campaign,
+        )
         if base is None or target.version_number - base.version_number > C.DOCUMENT_VERSION_MAX_DELTA_CHAIN:
             raise DocumentVersionIntegrityError(document_id=document_id, version_id=version_id)
         cls.check_schema(base)
-        state = DocumentSnapshotService.load(workspace=workspace, document_id=document_id, version_id=base.id)
-        scope = dict(workspace=workspace, document_id=document_id, after_version=base.version_number, through_version=target.version_number)
+        state = DocumentSnapshotService.load(
+            workspace=workspace, document_id=document_id, version_id=base.id,
+            include_archived_campaign=include_archived_campaign,
+        )
+        scope = dict(
+            workspace=workspace, document_id=document_id,
+            after_version=base.version_number, through_version=target.version_number,
+            include_archived_campaign=include_archived_campaign,
+        )
         expected, total_bytes, total_changes = base.version_number + 1, 0, 0
         for version in DocumentVersionSelector.get_replay_versions(**scope).iterator(chunk_size=100):
             cls.check_schema(version)
             if version.version_number != expected or version.storage_type != Storage.DELTA or version.schema_version != base.schema_version or not 1 <= version.change_count <= C.MAX_DOCUMENT_VERSION_DELTA_CHANGES:
                 raise DocumentVersionIntegrityError(document_id=document_id, version_id=version.id)
             changes = []
-            for record in DocumentVersionSelector.get_changes(workspace=workspace, document_id=document_id, version_id=version.id).iterator(chunk_size=C.DOCUMENT_VERSION_CHANGE_BATCH_SIZE):
+            for record in DocumentVersionSelector.get_changes(
+                workspace=workspace, document_id=document_id, version_id=version.id,
+                include_archived_campaign=include_archived_campaign,
+            ).iterator(chunk_size=C.DOCUMENT_VERSION_CHANGE_BATCH_SIZE):
                 change = cls.serialize_change(record)
                 total_changes += 1
                 try:
@@ -170,7 +216,9 @@ class DocumentVersionService:
             DocumentVersionValidator.validate_delta(changes)
         elif not force_snapshot and operation not in C.DOCUMENT_VERSION_ALLOW_EMPTY_CHANGE_OPERATIONS:
             return None
-        snapshot = force_snapshot or cls.should_snapshot(workspace=workspace, document=document, operation=operation, changes=changes)
+        snapshot = force_snapshot or not changes or cls.should_snapshot(
+            workspace=workspace, document=document, operation=operation, changes=changes,
+        )
         if snapshot and state is None:
             state = DocumentSnapshotService.capture(workspace=workspace, document=document)
         version = DocumentVersion.objects.create(document=document, version_number=document.latest_version + 1, document_revision=document.revision, storage_type=Storage.SNAPSHOT if snapshot else Storage.DELTA, operation_type=operation, summary=summary, description=description, change_count=len(changes), schema_version=C.DOCUMENT_HISTORY_SCHEMA_VERSION, created_by=user, restored_from=restored_from)
@@ -181,6 +229,20 @@ class DocumentVersionService:
             DocumentVersionChange.objects.bulk_create(batch, batch_size=C.DOCUMENT_VERSION_CHANGE_BATCH_SIZE)
         document.latest_version = version.version_number
         document.save(update_fields=['latest_version'])
+
+        # The immutable version is recorded before approval invalidation.
+        # Run in the same transaction, including direct restore/version paths.
+        if version.version_number > 1:
+            from campaignflow.documents.approval_services import DocumentApprovalService
+            if document.is_archived:
+                DocumentApprovalService.handle_document_archived(
+                    workspace=workspace, document=document, user=user,
+                )
+            else:
+                DocumentApprovalService.handle_document_mutation(
+                    workspace=workspace, document=document, user=user,
+                )
+
         transaction.on_commit(lambda: logger.info('Document version committed', extra={'document_id': str(document.id), 'version_id': str(version.id), 'version_number': version.version_number, 'storage_type': str(version.storage_type)}))
         return version
 
@@ -207,12 +269,13 @@ class DocumentVersionService:
             document = cls.lock_document(workspace=workspace, document_id=document_id)
             cls.check_expected(document=document, expected_revision=expected_revision, expected_version=expected_version)
             cls._initialize_locked(workspace=workspace, document=document)
+            previous_revision = document.revision
             previous = DocumentSnapshotService.capture(workspace=workspace, document=document)
             yield document
             document.refresh_from_db()
             state = DocumentSnapshotService.capture(workspace=workspace, document=document)
             if _equal(previous, state):
-                if operation == Operation.RESTORE_VERSION:
+                if operation == Operation.RESTORE_VERSION or document.revision != previous_revision:
                     cls._persist(workspace=workspace, document=document, operation=operation, user=user, changes=[], state=state, force_snapshot=True, summary=summary, description=description, restored_from=restored_from)
                 return
             try:
@@ -230,6 +293,7 @@ class DocumentVersionService:
             document = cls.lock_document(workspace=workspace, document_id=document_id)
             cls.check_expected(document=document, expected_revision=expected_revision, expected_version=expected_version)
             cls._initialize_locked(workspace=workspace, document=document)
+            previous_revision = document.revision
             yield document
             document.refresh_from_db()
             try:
@@ -239,11 +303,32 @@ class DocumentVersionService:
             else:
                 if changes:
                     cls._persist(workspace=workspace, document=document, operation=operation, user=user, changes=changes, summary=summary)
+                elif document.revision != previous_revision:
+                    cls._persist(
+                        workspace=workspace, document=document, operation=operation,
+                        user=user, changes=[], force_snapshot=True, summary=summary,
+                    )
 
     @classmethod
     @transaction.atomic
     def checkpoint(cls, *, workspace, document_id, user, expected_revision=None, expected_version=None, summary='', description=''):
         document = cls.lock_document(workspace=workspace, document_id=document_id)
         cls.check_expected(document=document, expected_revision=expected_revision, expected_version=expected_version)
-        cls._initialize_locked(workspace=workspace, document=document)
-        return cls._persist(workspace=workspace, document=document, operation=Operation.CHECKPOINT, user=user, changes=[], force_snapshot=True, summary=summary, description=description)
+        if document.is_archived:
+            raise ValidationError("Archived documents cannot receive checkpoints.")
+        head = cls._initialize_locked(workspace=workspace, document=document)
+        if head.document_revision != document.revision:
+            raise DocumentVersionIntegrityError(document_id=document.id)
+        # A non-material checkpoint must be a faithful copy of the head,
+        # not a way to hide an unversioned change under an existing approval.
+        state = DocumentSnapshotService.capture(workspace=workspace, document=document)
+        previous = cls.reconstruct(
+            workspace=workspace, document_id=document.id, version_id=head.pk,
+        )
+        if not _equal(previous, state):
+            raise DocumentVersionIntegrityError(document_id=document.id, version_id=head.pk)
+        return cls._persist(
+            workspace=workspace, document=document, operation=Operation.CHECKPOINT,
+            user=user, changes=[], state=state, force_snapshot=True,
+            summary=summary, description=description,
+        )

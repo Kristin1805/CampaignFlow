@@ -72,7 +72,7 @@ class ClientReviewerAccessService:
         cls.require_atomic_transaction()
 
         client = ClientSelector.get_for_update(
-            workspace_id=workspace.id, client_id=client_id, include_archived=include_archived,
+            workspace=workspace, client_id=client_id, include_archived=include_archived,
         )
 
         if client is None:

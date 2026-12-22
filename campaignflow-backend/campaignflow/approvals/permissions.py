@@ -25,6 +25,8 @@ class TaskApprovalPermission:
         if membership is None:
             raise NotFound("Workspace not found.")
 
+        if membership.role not in cls.REVIEWER_ROLES:
+            raise PermissionDenied("Internal workspace membership required.")
         return membership
 
     @classmethod
@@ -315,9 +317,17 @@ class ApprovalRequestPermission(ApprovalBasePermission):
         if approval_request.campaign.workspace_id != approval_request.workspace_id:
             raise NotFound("Approval request not found.")
 
+        if approval_request.client_id != approval_request.campaign.client_id:
+            raise NotFound("Approval request not found.")
+
         if approval_request.client_id is not None:
             if approval_request.client.workspace_id != approval_request.workspace_id:
                 raise NotFound("Approval request not found.")
+
+        if not ApprovalRequestSelector.get_scoped_queryset(
+            workspace_id=approval_request.workspace_id, include_archived=True,
+        ).filter(pk=approval_request.pk).exists():
+            raise NotFound("Approval request not found.")
 
     @classmethod
     def require_list(cls, *, membership, workspace_id):
@@ -343,20 +353,14 @@ class ApprovalRequestPermission(ApprovalBasePermission):
 
     @classmethod
     def require_document_submission(cls, *, membership, document, user):
-        workspace_id = document.campaign.workspace_id
+        from campaignflow.documents.permissions import DocumentApprovalPermission
 
-        cls.require_internal_member(membership=membership, workspace_id=workspace_id, user=user)
-
-        if document.is_archived or document.campaign.is_archived:
-            raise PermissionDenied("Archived documents cannot be submitted for approval.")
-
-        if cls.can_manage(membership):
-            return
-
-        if document.created_by_id == user.id:
-            return
-
-        raise PermissionDenied("You cannot submit this document for approval.")
+        cls.require_internal_member(
+            membership=membership, workspace_id=document.campaign.workspace_id, user=user,
+        )
+        DocumentApprovalPermission.require_submit(
+            membership=membership, document=document,
+        )
 
     @classmethod
     def require_submit(cls, *, membership, target_type, target, workflow, user):
@@ -403,6 +407,9 @@ class ApprovalRequestPermission(ApprovalBasePermission):
 
     @classmethod
     def can_view_client_request(cls, *, membership, approval_request):
+        if approval_request.target_type == ApprovalTargetType.DOCUMENT:
+            return False
+
         if not cls.is_client_member(membership):
             return False
 
@@ -494,6 +501,9 @@ class ApprovalReviewerPermission(ApprovalBasePermission):
 
     @classmethod
     def require_client_reviewer(cls, *, membership, approval_request, user=None):
+        if approval_request.target_type == ApprovalTargetType.DOCUMENT:
+            raise PermissionDenied("Client document review is not configured.")
+
         if approval_request.client_id is None:
             raise PermissionDenied("Client reviewer access is required.")
 
@@ -589,6 +599,15 @@ class ApprovalDecisionPermission(ApprovalBasePermission):
 
         if reviewer.activated_at is None:
             raise PermissionDenied("This reviewer assignment has not been activated.")
+
+        if approval_request.target_type == ApprovalTargetType.DOCUMENT:
+            if approval_request.document_id is None or approval_request.document.is_archived:
+                raise PermissionDenied("Archived or missing documents cannot receive approval decisions.")
+        elif approval_request.target_type == ApprovalTargetType.CONTENT:
+            if approval_request.content_item_id is None or approval_request.content_item.is_archived:
+                raise PermissionDenied("Archived or missing content cannot receive approval decisions.")
+        else:
+            raise PermissionDenied("Unsupported approval target.")
 
         if approval_request.campaign.is_archived:
             raise PermissionDenied("Archived campaigns cannot receive approval decisions.")

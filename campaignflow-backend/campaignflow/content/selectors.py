@@ -34,16 +34,24 @@ class ContentSelector:
     def get_campaign(*, workspace, campaign_id):
         return Campaign.objects.filter(
             id=campaign_id, workspace=workspace, is_archived=False,
-        ).select_related("workspace").first()
+        ).filter(
+            Q(client__isnull=True) | Q(client__workspace=workspace, client__is_archived=False),
+        ).select_related("workspace", "client").first()
 
     @staticmethod
     def get_scoped_queryset(*, workspace):
-        return ContentItem.objects.filter(campaign__workspace=workspace, campaign__is_archived=False)
+        return ContentItem.objects.filter(
+            campaign__workspace=workspace, campaign__is_archived=False,
+            platform__workspace=workspace, content_format__workspace=workspace,
+        ).filter(
+            Q(campaign__client__isnull=True)
+            | Q(campaign__client__workspace=workspace, campaign__client__is_archived=False),
+        )
 
     @classmethod
     def get_base_queryset(cls, *, workspace):
         return cls.get_scoped_queryset(workspace=workspace).select_related(
-            "campaign", "campaign__workspace", "platform", "content_format",
+            "campaign", "campaign__workspace", "campaign__client", "platform", "content_format",
             "assignee", "assignee__user", "created_by", "updated_by",
         )
 
@@ -74,7 +82,7 @@ class ContentSelector:
         if not include_archived:
             queryset = queryset.filter(is_archived=False)
 
-        return queryset.first()
+        return cls.with_approval_summary(workspace=workspace, queryset=queryset).first()
 
     @staticmethod
     def apply_search(*, queryset, search):
@@ -108,6 +116,7 @@ class ContentSelector:
                 queryset = queryset.filter(**{field: filters[key]})
 
         queryset = cls.apply_search(queryset=queryset, search=filters.get("search"))
+        queryset = cls.with_approval_summary(workspace=workspace, queryset=queryset)
         tz = ZoneInfo(workspace.timezone)
 
         if filters.get("date_from"):
@@ -165,20 +174,29 @@ class ContentSelector:
 
 
     @classmethod
-    def get_for_approval(cls, *, workspace, content_id, include_archived=False):
-        queryset = cls.get_base_queryset(workspace=workspace).select_related("campaign__client").filter(id=content_id)
+    def get_approval_queryset(cls, *, workspace, include_archived=False):
         if not include_archived:
-            queryset = queryset.filter(is_archived=False)
-        return queryset.first()
+            return cls.get_base_queryset(workspace=workspace).filter(is_archived=False)
+        return ContentItem.objects.filter(
+            campaign__workspace=workspace, platform__workspace=workspace,
+            content_format__workspace=workspace,
+        ).filter(
+            Q(campaign__client__isnull=True) | Q(campaign__client__workspace=workspace),
+        ).select_related("campaign", "campaign__client", "platform", "content_format")
+
+    @classmethod
+    def get_for_approval(cls, *, workspace, content_id, include_archived=False):
+        return cls.get_approval_queryset(
+            workspace=workspace, include_archived=include_archived,
+        ).filter(id=content_id).first()
 
     @classmethod
     def get_for_approval_update(cls, *, workspace, content_id, include_archived=False):
         if not transaction.get_connection().in_atomic_block:
             raise RuntimeError("Approval target locking requires an active transaction.")
-        queryset = cls.get_base_queryset(workspace=workspace).select_related("campaign__client").select_for_update(of=("self",)).filter(id=content_id)
-        if not include_archived:
-            queryset = queryset.filter(is_archived=False)
-        return queryset.first()
+        return cls.get_approval_queryset(
+            workspace=workspace, include_archived=include_archived,
+        ).select_for_update(of=("self",)).filter(id=content_id).first()
 
     @staticmethod
     def get_active_approval(*, workspace, content_id, for_update=False):
@@ -214,6 +232,7 @@ class ContentSelector:
             has_active_approval=Exists(active),
             latest_approval_id=Subquery(requests.values("id")[:1]),
             latest_approval_status=Subquery(requests.values("status")[:1]),
+            latest_approval_revision=Subquery(requests.values("content_revision")[:1]),
         )
 
 
@@ -382,6 +401,7 @@ class PostingPlanSelector:
 
         expression = F(field).desc(nulls_last=True) if descending else F(field).asc(nulls_last=True)
 
+        queryset = ContentSelector.with_approval_summary(workspace=workspace, queryset=queryset)
         return queryset.order_by(expression, "id")
 
     @staticmethod

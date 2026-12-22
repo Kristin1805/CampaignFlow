@@ -1,4 +1,4 @@
-from django.db.models import Count, Exists, OuterRef, Prefetch, Q
+from django.db.models import Count, Exists, F, OuterRef, Prefetch, Q, Subquery
 
 from .models import TaskApproval, ApprovalStatus, ClientReviewerAccess, ApprovalWorkflow, ApprovalWorkflowStage, ApprovalWorkflowStageReviewer, ApprovalRequest, ApprovalRequestStage, ApprovalRequestReviewer, ApprovalDecision
 from .enums import ApprovalTargetType, ApprovalStageType, ApprovalRequestStatus, ApprovalStageStatus, ApprovalReviewerStatus
@@ -36,7 +36,9 @@ class TaskApprovalSelector:
 
     @staticmethod
     def get_scoped_queryset(*, workspace, include_archived=False):
-        queryset = TaskApproval.objects.filter(task__campaign__workspace_id=workspace.id)
+        queryset = TaskApproval.objects.filter(
+            task__campaign__workspace_id=workspace.id, reviewer__workspace_id=workspace.id,
+        )
 
         if not include_archived:
             queryset = queryset.filter(task__campaign__is_archived=False)
@@ -465,8 +467,13 @@ class ApprovalRequestSelector:
             workspace_id=workspace_id,
             campaign__workspace_id=workspace_id,
             workflow__workspace_id=workspace_id,
+            workflow__target_type=F("target_type"),
         ).filter(
-            Q(client__isnull=True) | Q(client__workspace_id=workspace_id),
+            Q(client__isnull=True, campaign__client__isnull=True)
+            | Q(client__workspace_id=workspace_id, client_id=F("campaign__client_id")),
+        ).filter(
+            Q(workflow__client__isnull=True)
+            | Q(workflow__client_id=F("client_id")),
         ).filter(
             Q(
                 target_type=ApprovalTargetType.CONTENT,
@@ -512,7 +519,9 @@ class ApprovalRequestSelector:
             "content_item", "document", "document_version",
         ).defer(
             "content_item__description",
-            "content_item__copy_text",
+            "content_item__copy", "content_item__creative_instructions",
+            "content_item__internal_notes", "content_item__hashtags",
+            "document__content", "document__structure_snapshot",
         )
 
     @staticmethod
@@ -682,12 +691,19 @@ class ApprovalRequestSelector:
 
     @classmethod
     def get_approved_content_snapshot(cls, *, workspace_id, content_item_id, snapshot_hash, schema_version):
-        return cls.get_target_history(
+        # This is deliberately stricter than a historical hash lookup:
+        # only the latest request for the live, exact revision can qualify.
+        history = cls.get_target_history(
             workspace_id=workspace_id,
             target_type=ApprovalTargetType.CONTENT,
             target_id=content_item_id,
+            include_archived=False,
+        )
+        return history.filter(
+            pk=Subquery(history.values("pk")[:1]),
             status=ApprovalRequestStatus.APPROVED,
-        ).filter(
+            content_revision=F("content_item__approval_revision"),
+            content_revision__isnull=False,
             content_snapshot_hash=snapshot_hash,
             content_snapshot_schema_version=schema_version,
         ).first()
@@ -710,13 +726,19 @@ class ApprovalRequestSelector:
         )
 
         if client_only:
-            assignments = assignments.filter(stage__stage_type=ApprovalStageType.CLIENT)
+            assignments = assignments.filter(
+                stage__stage_type=ApprovalStageType.CLIENT,
+                member__role=WorkspaceMember.Role.GUEST,
+            )
         else:
-            assignments = assignments.filter(stage__stage_type=ApprovalStageType.INTERNAL)
+            assignments = assignments.filter(
+                stage__stage_type=ApprovalStageType.INTERNAL,
+                member__role__in=(WorkspaceMember.Role.ADMIN, WorkspaceMember.Role.MANAGER, WorkspaceMember.Role.MEMBER),
+            )
 
         queryset = cls.get_base_queryset(
             workspace_id=workspace_id,
-            include_archived=include_archived,
+            include_archived=include_archived and not client_only,
         ).filter(Exists(assignments))
 
         if client_only:
@@ -731,7 +753,9 @@ class ApprovalRequestSelector:
                 revoked_at__isnull=True,
             )
 
-            queryset = queryset.filter(Exists(active_access))
+            queryset = queryset.filter(
+                target_type=ApprovalTargetType.CONTENT,
+            ).filter(Exists(active_access))
 
         if status is not None:
             queryset = queryset.filter(status=status)
@@ -996,16 +1020,9 @@ class ApprovalRequestReviewerSelector:
 
     @classmethod
     def get_pending_for_member(cls, *, workspace_id, request_id, member_id, for_update=False):
-        queryset = cls.get_base_queryset(
-            workspace_id=workspace_id,
-        ).filter(
-            stage__request_id=request_id,
-            stage__request__status=ApprovalRequestStatus.IN_PROGRESS,
-            stage__status=ApprovalStageStatus.PENDING,
-            member_id=member_id,
-            member__user__is_active=True,
-            status=ApprovalReviewerStatus.PENDING,
-        )
+        queryset = cls.get_pending_queue_queryset(
+            workspace_id=workspace_id, member_id=member_id,
+        ).filter(stage__request_id=request_id)
 
         if for_update:
             queryset = queryset.select_for_update(of=("self",))
@@ -1057,6 +1074,7 @@ class ApprovalRequestReviewerSelector:
     def get_pending_queue_queryset(cls, *, workspace_id, member_id=None, campaign_id=None, client_id=None, target_type=None, stage_type=None):
         queryset = cls.get_scoped_queryset(workspace_id=workspace_id).filter(
             status=ApprovalReviewerStatus.PENDING,
+            activated_at__isnull=False,
             stage__status=ApprovalStageStatus.PENDING,
             stage__request__status=ApprovalRequestStatus.IN_PROGRESS,
             member__user__is_active=True,
@@ -1088,8 +1106,19 @@ class ApprovalRequestReviewerSelector:
         )
 
         return queryset.filter(
-            Q(stage__stage_type=ApprovalStageType.INTERNAL)
-            | Q(stage__stage_type=ApprovalStageType.CLIENT, stage__request__client__isnull=False) & Q(Exists(active_access)),
+            Q(
+                stage__stage_type=ApprovalStageType.INTERNAL,
+                member__role__in=(WorkspaceMember.Role.ADMIN, WorkspaceMember.Role.MANAGER, WorkspaceMember.Role.MEMBER),
+            )
+            | (
+                Q(
+                    stage__stage_type=ApprovalStageType.CLIENT,
+                    stage__request__target_type=ApprovalTargetType.CONTENT,
+                    stage__request__client__isnull=False,
+                    member__role=WorkspaceMember.Role.GUEST,
+                )
+                & Q(Exists(active_access))
+            ),
         )
 
     @classmethod

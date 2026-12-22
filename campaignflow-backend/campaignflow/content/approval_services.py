@@ -49,11 +49,18 @@ class ContentApprovalService:
 
     @staticmethod
     def validate_content_scope(*, workspace, content_item, include_archived=False):
-        if content_item.campaign.workspace_id != workspace.id:
+        campaign = content_item.campaign
+        if campaign.workspace_id != workspace.id:
+            raise NotFound("Content item not found.")
+        if campaign.client_id is not None and campaign.client.workspace_id != workspace.id:
             raise NotFound("Content item not found.")
 
         if not include_archived:
-            if content_item.is_archived or content_item.campaign.is_archived:
+            if (
+                content_item.is_archived
+                or campaign.is_archived
+                or (campaign.client_id is not None and campaign.client.is_archived)
+            ):
                 raise ValidationError({
                     "content_item": "Archived content cannot participate in approvals.",
                 })
@@ -184,7 +191,14 @@ class ContentApprovalService:
         if approval_request.client_id != content_item.campaign.client_id:
             return False
 
-        if content_item.is_archived or content_item.campaign.is_archived:
+        if (
+            content_item.is_archived
+            or content_item.campaign.is_archived
+            or (
+                content_item.campaign.client_id is not None
+                and content_item.campaign.client.is_archived
+            )
+        ):
             return False
 
         ContentApprovalSnapshotService.validate_request_snapshot(
@@ -506,17 +520,48 @@ class ContentApprovalService:
                 "approval_request": "Approval request is not superseded.",
             })
 
-        if content_item.is_archived or content_item.campaign.is_archived:
-            return content_item
+        from campaignflow.approvals.selectors import ApprovalRequestSelector
 
-        latest_request = cls.get_latest_request(
-            workspace=workspace, content_item=content_item,
+        if approval_request.client_id != content_item.campaign.client_id:
+            raise ValidationError({
+                "approval_request": "Approval request client scope has changed.",
+            })
+
+        latest_request = ApprovalRequestSelector.get_latest_for_target(
+            workspace_id=workspace.pk,
+            target_type=ApprovalTargetType.CONTENT,
+            target_id=content_item.pk,
+            include_archived=True,
         )
 
-        if latest_request is None or latest_request.id != approval_request.id:
+        if latest_request is None or latest_request.pk != approval_request.pk:
             return content_item
 
         if content_item.status != CONTENT_APPROVAL_PENDING_STATUS:
+            return content_item
+
+        if content_item.is_archived or content_item.campaign.is_archived:
+            # Archival has already been persisted. Do not run full_clean()
+            # against unrelated fields that may require an active campaign.
+            # Only the validated approval-managed status and history change.
+            previous_status = content_item.status
+            new_status = CONTENT_APPROVAL_SUPERSEDED_STATUS
+            cls.validate_lifecycle_transition(
+                current_status=previous_status, new_status=new_status,
+            )
+            if previous_status == new_status:
+                return content_item
+
+            content_item.status = new_status
+            content_item.updated_by = user
+            content_item.save(update_fields=CONTENT_APPROVAL_STATUS_UPDATE_FIELDS)
+            cls.record_status_history(
+                content_item=content_item,
+                previous_status=previous_status,
+                new_status=new_status,
+                user=user,
+                comment=CONTENT_APPROVAL_HISTORY_COMMENTS["superseded"],
+            )
             return content_item
 
         return cls._change_status(
@@ -678,6 +723,14 @@ class ContentApprovalService:
         approval_request, superseded = ApprovalLifecycleService.handle_content_archived(
             workspace=workspace, content_item=content_item,
         )
+
+        if superseded:
+            cls.handle_superseded(
+                workspace=workspace,
+                content_item=content_item,
+                approval_request=approval_request,
+                user=user,
+            )
 
         return {
             "approval_request": approval_request,

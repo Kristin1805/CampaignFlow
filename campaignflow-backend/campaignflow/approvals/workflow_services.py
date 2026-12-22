@@ -79,7 +79,7 @@ class ApprovalWorkflowService:
             return None
 
         client = ClientSelector.get_for_update(
-            workspace_id=workspace.id,
+            workspace=workspace,
             client_id=client_id,
             include_archived=True,
         )

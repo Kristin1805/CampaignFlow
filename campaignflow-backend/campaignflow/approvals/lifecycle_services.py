@@ -483,6 +483,8 @@ class ApprovalLifecycleService:
         active_client_member_ids = set()
 
         if stage.stage_type == ApprovalStageType.CLIENT:
+            if approval_request.target_type == ApprovalTargetType.DOCUMENT:
+                raise ValidationError({"stage": "Client document review is not configured."})
             if approval_request.client_id is None:
                 raise ValidationError({"client": "Client approval stage requires a client."})
 
@@ -1068,6 +1070,16 @@ class ApprovalLifecycleService:
             if stage is None:
                 raise ValidationError({"stage": "Invalid runtime approval stage."})
 
+            if (approval_request.target_type == ApprovalTargetType.DOCUMENT
+                    and stage.stage_type == ApprovalStageType.CLIENT):
+                invalid_assignments.append({
+                    "reviewer_id": reviewer.id,
+                    "member_id": reviewer.member_id,
+                    "stage_id": stage.id,
+                    "reason": "client_document_review_unavailable",
+                })
+                continue
+
             if member is None:
                 invalid_assignments.append({
                     "reviewer_id": reviewer.id,
@@ -1160,3 +1172,91 @@ class ApprovalLifecycleService:
             reason=reason,
             now=timezone.now(),
         )
+
+    @classmethod
+    def handle_campaign_archived(cls, *, workspace, campaign, user):
+        """Close active requests and sync content in the archive transaction.
+
+        Caller must already hold the Workspace, Client (when present) and
+        Campaign row locks and authorize the archiving actor. Lock targets
+        before requests, then their stages and reviewers.
+        """
+        from campaignflow.content.approval_services import ContentApprovalService
+
+        cls.require_atomic_transaction()
+
+        if campaign.workspace_id != workspace.pk:
+            raise NotFound("Campaign not found.")
+        if not campaign.is_archived:
+            raise ValidationError({"campaign": "Campaign must be archived first."})
+
+        candidates = ApprovalRequestSelector.get_scoped_queryset(
+            workspace_id=workspace.pk, include_archived=True,
+        ).filter(
+            campaign_id=campaign.pk,
+            status__in=APPROVAL_REQUEST_ACTIVE_STATUSES,
+        ).order_by("pk").values_list(
+            "pk", "target_type", "content_item_id", "document_id",
+        )
+
+        now = timezone.now()
+        count = 0
+
+        for request_id, target_type, content_id, document_id in candidates.iterator(
+            chunk_size=APPROVAL_BULK_UPDATE_BATCH_SIZE,
+        ):
+            target_id = content_id if target_type == ApprovalTargetType.CONTENT else document_id
+            model = ApprovalRequestService.get_target_model(target_type)
+
+            # The parent campaign is already locked. Avoid fetching document
+            # bodies or content payloads when closing an archived request.
+            fields = (
+                ("id", "campaign_id", "is_archived", "status", "updated_by_id")
+                if target_type == ApprovalTargetType.CONTENT
+                else ("id", "campaign_id")
+            )
+            target = model.objects.filter(
+                pk=target_id, campaign_id=campaign.pk,
+            ).only(*fields).select_for_update(of=("self",)).first()
+
+            if target is None:
+                raise NotFound("Approval target not found.")
+
+            target.campaign = campaign
+
+            approval_request = ApprovalRequestSelector.get_for_update(
+                workspace_id=workspace.pk,
+                request_id=request_id,
+                include_archived=True,
+                include_snapshot=False,
+            )
+            if approval_request is None:
+                raise NotFound("Approval request not found.")
+
+            if (
+                approval_request.target_type != target_type
+                or cls.get_target_id(approval_request) != target.pk
+                or approval_request.campaign_id != campaign.pk
+                or approval_request.client_id != campaign.client_id
+            ):
+                raise ValidationError({
+                    "approval_request": "Approval target scope has changed.",
+                })
+
+            if approval_request.status not in APPROVAL_REQUEST_ACTIVE_STATUSES:
+                continue
+
+            approval_request = cls._supersede_locked_request(
+                workspace=workspace,
+                approval_request=approval_request,
+                now=now,
+            )
+            if target_type == ApprovalTargetType.CONTENT:
+                ContentApprovalService.handle_superseded(
+                    workspace=workspace,
+                    content_item=target,
+                    approval_request=approval_request,
+                    user=user,
+                )
+            count += 1
+        return count

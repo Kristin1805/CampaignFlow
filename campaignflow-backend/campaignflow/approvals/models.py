@@ -2,7 +2,7 @@ import uuid
 
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
-from django.db import models
+from django.db import models, transaction
 from django.db.models import Q, F
 from django.utils import timezone
 
@@ -210,6 +210,21 @@ class ApprovalWorkflowStageReviewer(models.Model):
             return
 
 
+class ImmutableApprovalRequestQuerySet(models.QuerySet):
+    def update(self, **kwargs):
+        raise ValidationError("Approval requests must be transitioned by the approval service.")
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        raise ValidationError("Approval requests must be transitioned by the approval service.")
+
+    def delete(self):
+        raise ValidationError("Approval request history cannot be deleted.")
+
+    def bulk_create(self, objs, batch_size=None, ignore_conflicts=False,
+                    update_conflicts=False, update_fields=None, unique_fields=None):
+        raise ValidationError("Approval requests must be created by the approval service.")
+
+
 class ApprovalRequest(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     workspace = models.ForeignKey("organization.Workspace", on_delete=models.PROTECT, related_name="approval_requests", db_index=False)
@@ -224,6 +239,9 @@ class ApprovalRequest(models.Model):
     content_snapshot = models.JSONField(null=True, blank=True)
     content_snapshot_hash = models.CharField(max_length=64, blank=True, default="")
     content_snapshot_schema_version = models.PositiveSmallIntegerField(null=True, blank=True)
+    # NULL is permitted only for document requests and historical content
+    # requests created before revision tracking was introduced.
+    content_revision = models.PositiveBigIntegerField(null=True, blank=True, editable=False)
 
     document = models.ForeignKey("documents.Document", on_delete=models.PROTECT, null=True, blank=True, related_name="approval_requests", db_index=False)
     document_version = models.ForeignKey("documents.DocumentVersion", on_delete=models.PROTECT, null=True, blank=True, related_name="approval_requests")
@@ -239,6 +257,13 @@ class ApprovalRequest(models.Model):
     created_at = models.DateTimeField(default=timezone.now, editable=False)
     completed_at = models.DateTimeField(null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    objects = ImmutableApprovalRequestQuerySet.as_manager()
+
+    RUNTIME_UPDATE_FIELDS = frozenset({
+        "status", "completed_at", "cancelled_by", "cancelled_by_id",
+        "cancellation_reason", "updated_at",
+    })
 
     class Meta:
         ordering = ["-created_at", "-id"]
@@ -260,6 +285,12 @@ class ApprovalRequest(models.Model):
                     & ~Q(content_snapshot_hash="")
                 ) | Q(target_type=ApprovalTargetType.DOCUMENT, content_item__isnull=True, content_snapshot__isnull=True, content_snapshot_hash="", content_snapshot_schema_version__isnull=True, document__isnull=False, document_version__isnull=False),
                 name="appr_request_target_exclusive",
+            ),
+            models.CheckConstraint(
+                condition=Q(content_revision__isnull=True) | Q(
+                    target_type=ApprovalTargetType.CONTENT, content_revision__gte=1,
+                ),
+                name="appr_request_content_revision_valid",
             ),
             models.UniqueConstraint(fields=["content_item"], condition=Q(content_item__isnull=False, status__in=[ApprovalRequestStatus.PENDING, ApprovalRequestStatus.IN_PROGRESS]), name="appr_unique_active_content"),
             models.UniqueConstraint(fields=["document"], condition=Q(document__isnull=False, status__in=[ApprovalRequestStatus.PENDING, ApprovalRequestStatus.IN_PROGRESS]), name="appr_unique_active_document"),
@@ -284,6 +315,30 @@ class ApprovalRequest(models.Model):
         self.validate_scope()
         self.validate_target()
         self.validate_previous_request()
+
+    def save(self, *args, **kwargs):
+        if self._state.adding:
+            if self.target_type == ApprovalTargetType.CONTENT:
+                if type(self.content_revision) is not int or self.content_revision < 1:
+                    raise ValidationError({"content_revision": "A submitted content revision is required."})
+            elif self.content_revision is not None:
+                raise ValidationError({"content_revision": "Document requests cannot have a content revision."})
+            kwargs["force_insert"] = True
+        else:
+            fields = kwargs.get("update_fields")
+            if fields is None or not set(fields) <= self.RUNTIME_UPDATE_FIELDS:
+                raise ValidationError("Submitted approval data is immutable.")
+            with transaction.atomic():
+                previous = type(self).objects.select_for_update(of=("self",)).filter(
+                    pk=self.pk,
+                ).values_list("status", flat=True).first()
+                if previous not in (ApprovalRequestStatus.PENDING, ApprovalRequestStatus.IN_PROGRESS):
+                    raise ValidationError("Completed approval requests are immutable.")
+                return super().save(*args, **kwargs)
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Approval request history cannot be deleted.")
 
     def validate_scope(self):
         errors = {}
