@@ -50,6 +50,7 @@ INSTALLED_APPS = [
     "campaignflow.content.apps.ContentConfig",
     "campaignflow.comments.apps.CommentsConfig",
     "campaignflow.media.apps.MediaConfig",
+    "campaignflow.exports.apps.ExportsConfig",
 ]
 
 MIDDLEWARE = [
@@ -272,3 +273,16 @@ STORAGES = {
         },
     },
 }
+
+
+EXPORT_MAX_RECORDS = 100_000
+
+EXPORT_MAX_FILE_SIZE = 50 * 1024 * 1024
+
+EXPORT_EXPIRATION_HOURS = 168
+
+EXPORT_QUERY_BATCH_SIZE = 1000
+
+EXPORT_MAX_COLUMNS = 100
+
+EXPORT_MAX_WORKSHEETS = 10
