@@ -115,6 +115,10 @@ class CampaignService:
         from campaignflow.approvals.models import ApprovalRequest
         if ApprovalRequest.objects.filter(workspace_id=workspace.pk, campaign_id=campaign.pk).exists():
             raise ValidationError({"client_id": "Cannot change the client of a campaign with approval history."})
+        from campaignflow.media.selectors import MediaSelector
+        if MediaSelector.campaign_has_media_history(workspace.pk, campaign.pk):
+            raise ValidationError({"client_id": "Cannot change the client of a campaign with media history."})
+
 
     @staticmethod
     def get_changed_fields(*, campaign, data):
@@ -198,9 +202,11 @@ class CampaignService:
     @transaction.atomic
     def archive_campaign(cls, *, workspace, campaign_id, user):
         from campaignflow.approvals.lifecycle_services import ApprovalLifecycleService
+
         workspace = cls.get_locked_workspace(workspace=workspace)
         cls.require_admin(workspace=workspace, user=user)
         campaign = cls.lock_campaign_scope(workspace=workspace, campaign_id=campaign_id, include_archived=True)
+
         if not campaign.is_archived:
             campaign.is_archived = True
             campaign.archived_at = timezone.now()

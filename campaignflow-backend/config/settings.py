@@ -49,6 +49,7 @@ INSTALLED_APPS = [
     "campaignflow.notifications",
     "campaignflow.content.apps.ContentConfig",
     "campaignflow.comments.apps.CommentsConfig",
+    "campaignflow.media.apps.MediaConfig",
 ]
 
 MIDDLEWARE = [
@@ -255,3 +256,19 @@ CFENGINE_OUTPUT_SCHEMA = (
     / "contracts"
     / "optimize.output.schema.json"
 )
+
+
+STORAGES = {
+    "default": {
+        "BACKEND": "django.core.files.storage.FileSystemStorage",
+    },
+    "staticfiles": {
+        "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage",
+    },
+    "media_assets": {
+        "BACKEND": "campaignflow.media.storage.PrivateMediaStorage",
+        "OPTIONS": {
+            "location": BASE_DIR / "private_media",
+        },
+    },
+}

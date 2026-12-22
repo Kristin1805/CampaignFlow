@@ -8,4 +8,5 @@ urlpatterns = [
     path("api/", include("campaignflow.approvals.urls")),
     path("api/", include("campaignflow.optimizer.urls")),
     path("api/", include("campaignflow.content.urls")),
+    path("api/", include("campaignflow.media.urls")),
 ]

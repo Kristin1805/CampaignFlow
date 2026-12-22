@@ -994,7 +994,7 @@ class ApprovalSnapshotValidator:
         if type(schema_version) is not int:
             raise ValidationError({"content_snapshot_schema_version": "Expected an integer."})
 
-        if schema_version != APPROVAL_CONTENT_SNAPSHOT_SCHEMA_VERSION:
+        if schema_version not in (1, 2):
             raise ValidationError({
                 "content_snapshot_schema_version": "Unsupported content snapshot schema version.",
             })
