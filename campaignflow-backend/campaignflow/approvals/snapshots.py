@@ -68,9 +68,7 @@ CONTENT_SNAPSHOT_REFERENCE_REQUIRED_FIELDS = frozenset({
     "name",
 })
 
-CONTENT_SNAPSHOT_SUPPORTED_SCHEMA_VERSIONS = frozenset({
-    APPROVAL_CONTENT_SNAPSHOT_SCHEMA_VERSION,
-})
+CONTENT_SNAPSHOT_SUPPORTED_SCHEMA_VERSIONS = frozenset({1, 2})
 
 
 class ApprovalSnapshotHasher:
@@ -370,6 +368,16 @@ class ContentApprovalSnapshotService:
         for field in CONTENT_SNAPSHOT_TEXT_FIELDS:
             snapshot[field] = getattr(content_item, field)
 
+        # No-media requests deliberately retain v1 to preserve existing hashes.
+        # Media is immutable, ordered and bound to the exact content revision.
+        from campaignflow.media.snapshots import content_media_snapshot
+        media = content_media_snapshot(workspace=workspace, content_item=content_item)
+        if media:
+            snapshot["schema_version"] = 2
+            snapshot["media"] = media
+        else:
+            snapshot["schema_version"] = 1
+
         cls.validate_snapshot(snapshot)
 
         return snapshot
@@ -385,8 +393,9 @@ class ContentApprovalSnapshotService:
                 "schema_version": "Unsupported content snapshot schema version.",
             })
 
-        missing_fields = CONTENT_SNAPSHOT_REQUIRED_FIELDS - set(snapshot)
-        unknown_fields = set(snapshot) - CONTENT_SNAPSHOT_REQUIRED_FIELDS
+        required_fields = CONTENT_SNAPSHOT_REQUIRED_FIELDS | ({"media"} if schema_version == 2 else set())
+        missing_fields = required_fields - set(snapshot)
+        unknown_fields = set(snapshot) - required_fields
 
         if missing_fields or unknown_fields:
             raise ValidationError({
@@ -429,6 +438,9 @@ class ContentApprovalSnapshotService:
 
         cls.validate_hashtags(snapshot["hashtags"])
         cls.validate_datetime(snapshot["publication_at"], "publication_at")
+        if schema_version == 2:
+            from campaignflow.media.snapshots import validate_media_snapshot
+            validate_media_snapshot(snapshot["media"])
 
         return snapshot
 
@@ -445,7 +457,7 @@ class ContentApprovalSnapshotService:
         return {
             "content_snapshot": snapshot,
             "content_snapshot_hash": snapshot_hash,
-            "content_snapshot_schema_version": APPROVAL_CONTENT_SNAPSHOT_SCHEMA_VERSION,
+            "content_snapshot_schema_version": snapshot["schema_version"],
             "content_revision": content_item.approval_revision,
         }
 
@@ -519,6 +531,9 @@ class ContentApprovalSnapshotService:
 
         for field in CONTENT_SNAPSHOT_CLIENT_VISIBLE_FIELDS:
             projection[field] = deepcopy(snapshot[field])
+
+        if snapshot["schema_version"] == 2:
+            projection["media"] = deepcopy(snapshot["media"])
 
         return projection
 
@@ -615,8 +630,8 @@ class ContentApprovalSnapshotService:
 
         return [
             field
-            for field in sorted(CONTENT_SNAPSHOT_REQUIRED_FIELDS)
-            if previous[field] != current[field]
+            for field in sorted(set(previous) | set(current))
+            if previous.get(field) != current.get(field)
         ]
 
 

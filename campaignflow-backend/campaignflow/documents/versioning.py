@@ -201,13 +201,13 @@ class DocumentVersionService:
         return total_changes > C.MAX_DOCUMENT_VERSION_REPLAY_CHANGES or total_bytes > C.MAX_DOCUMENT_VERSION_REPLAY_BYTES
 
     @classmethod
-    def _persist(cls, *, workspace, document, operation, user, changes, state=None, force_snapshot=False, summary='', description='', restored_from=None):
+    def _persist(cls, *, workspace, document, operation, user, changes, state=None, force_snapshot=False, summary='', description='', restored_from=None, media_entries=None):
         # Private: document must have been locked by the enclosing mutation transaction.
         if not transaction.get_connection().in_atomic_block:
             raise RuntimeError('Version persistence requires an atomic transaction.')
         if operation not in Operation.values or not isinstance(summary, str) or not isinstance(description, str) or len(summary) > C.MAX_DOCUMENT_VERSION_SUMMARY_LENGTH or len(description) > C.MAX_DOCUMENT_VERSION_DESCRIPTION_LENGTH:
             raise ValidationError('Invalid version metadata.')
-        cls.check_head(workspace=workspace, document=document)
+        previous_version = cls.check_head(workspace=workspace, document=document)
         if (operation == Operation.RESTORE_VERSION) != (restored_from is not None):
             raise ValidationError('Invalid restoration source.')
         if restored_from is not None and (restored_from.document_id != document.id or restored_from.version_number > document.latest_version):
@@ -229,6 +229,16 @@ class DocumentVersionService:
             DocumentVersionChange.objects.bulk_create(batch, batch_size=C.DOCUMENT_VERSION_CHANGE_BATCH_SIZE)
         document.latest_version = version.version_number
         document.save(update_fields=['latest_version'])
+
+        # CF-068: immutable attachment lineage follows document history.
+        # Explicit media edits create a material revision; ordinary edits carry
+        # exact versions forward; restoration copies the restored version's set.
+        from campaignflow.media.document_history import record_document_media
+        record_document_media(
+            workspace=workspace, document=document, version=version,
+            previous_version=previous_version, restored_from=restored_from,
+            media_entries=media_entries, user=user,
+        )
 
         # The immutable version is recorded before approval invalidation.
         # Run in the same transaction, including direct restore/version paths.
