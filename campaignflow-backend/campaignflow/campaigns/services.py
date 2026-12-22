@@ -118,6 +118,9 @@ class CampaignService:
         from campaignflow.media.selectors import MediaSelector
         if MediaSelector.campaign_has_media_history(workspace.pk, campaign.pk):
             raise ValidationError({"client_id": "Cannot change the client of a campaign with media history."})
+        from campaignflow.imports.selectors import ImportSelector
+        if ImportSelector.campaign_has_import_history(workspace.pk, campaign.pk):
+            raise ValidationError({"client_id": "Cannot change the client of a campaign with import history."})
 
 
     @staticmethod
