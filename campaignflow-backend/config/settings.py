@@ -48,6 +48,7 @@ INSTALLED_APPS = [
     "campaignflow.dashboard",
     "campaignflow.notifications",
     "campaignflow.content.apps.ContentConfig",
+    "campaignflow.comments.apps.CommentsConfig",
 ]
 
 MIDDLEWARE = [
