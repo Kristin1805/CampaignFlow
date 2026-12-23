@@ -52,6 +52,7 @@ INSTALLED_APPS = [
     "campaignflow.media.apps.MediaConfig",
     "campaignflow.exports.apps.ExportsConfig",
     "campaignflow.imports.apps.ImportsConfig",
+    "campaignflow.utm.apps.UtmConfig",
 ]
 
 MIDDLEWARE = [
