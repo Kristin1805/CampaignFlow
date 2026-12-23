@@ -2,5 +2,7 @@ from django.apps import AppConfig
 
 
 class AnalyticsConfig(AppConfig):
-    name = 'campaignflow.analytics'
-
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "campaignflow.analytics"
+    label = "analytics"
+    verbose_name = "Budget and campaign analytics"
