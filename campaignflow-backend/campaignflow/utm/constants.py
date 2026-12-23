@@ -1,0 +1,12 @@
+UTM_FIELDS = ("utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "utm_id")
+UTM_REQUIRED_FIELDS = frozenset({"utm_source", "utm_medium", "utm_campaign"})
+UTM_MAX_URL_LENGTH = 2048
+UTM_MAX_VALUE_LENGTH = 255
+UTM_MAX_TEMPLATE_VALUE_LENGTH = 500
+UTM_MAX_NAME_LENGTH = 150
+UTM_MAX_DESCRIPTION_LENGTH = 5000
+UTM_MAX_BULK_ITEMS = 100
+UTM_MAX_PAYLOAD_BYTES = 512 * 1024
+UTM_PAGE_SIZE = 30
+UTM_MAX_PAGE_SIZE = 100
+UTM_TOKEN_NAMES = frozenset({"campaign", "campaign_id", "client", "platform", "content", "content_id"})
