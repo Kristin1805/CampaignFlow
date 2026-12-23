@@ -23,3 +23,7 @@ class ExportStateConflict(APIException):
     status_code = 409
     default_detail = "The operation is not allowed in the current export state."
     default_code = "export_state_conflict"
+
+
+class LeaseLost(Exception):
+    """The worker was cancelled or replaced; it must never publish."""
