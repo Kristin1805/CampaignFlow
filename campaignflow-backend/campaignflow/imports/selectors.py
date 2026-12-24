@@ -1,7 +1,7 @@
 from collections import defaultdict
 from uuid import UUID
 
-from django.db.models import F, Q
+from django.db.models import F, Q, Count
 from django.db.models.functions import Lower, Trim
 from rest_framework.exceptions import NotFound, ValidationError
 
@@ -93,11 +93,14 @@ class ImportSelector:
     @staticmethod
     def document_row_capacity(job):
         from campaignflow.documents.constants import MAX_DOCUMENT_TABLE_ROWS, MAX_DOCUMENT_TOTAL_ROWS
+
         rows = DocumentTableRow.objects.filter(table__document_id=job.document_id,
                                                table__document__campaign_id=job.campaign_id,
                                                table__document__campaign__workspace_id=job.workspace_id)
-        return max(0, min(MAX_DOCUMENT_TOTAL_ROWS - rows.count(),
-                          MAX_DOCUMENT_TABLE_ROWS - rows.filter(table_id=job.table_id).count()))
+
+        counts = rows.aggregate(total=Count("pk"), table_total=Count("pk", filter=Q(table_id=job.table_id)))
+
+        return max(0, min(MAX_DOCUMENT_TOTAL_ROWS - counts["total"], MAX_DOCUMENT_TABLE_ROWS - counts["table_total"]))
 
     @staticmethod
     def queued(limit):

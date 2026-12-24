@@ -46,7 +46,7 @@ def generation(cache, workspace_id):
 
 def cached_summary(scope, section, filters, compute):
     """Call only after live permission and scope validation; never cache personal queues."""
-    if scope.personal or getattr(settings, "DASHBOARD_CACHE_TTL", CACHE_TTL_SECONDS) <= 0 or transaction.get_connection().in_atomic_block:
+    if scope.personal or scope.membership.role not in ("admin", "manager") or getattr(settings, "DASHBOARD_CACHE_TTL", CACHE_TTL_SECONDS) <= 0 or transaction.get_connection().in_atomic_block:
         return compute()
     cache = None
     key = None
@@ -60,7 +60,7 @@ def cached_summary(scope, section, filters, compute):
             value = cache.get(key, MISS)
             # Backends can deserialize a different sentinel instance; our
             # values are always dicts, so do not depend on object identity.
-            if isinstance(value, dict):
+            if isinstance(value, dict) and generation(cache, scope.workspace.pk) == epoch:
                 return value
     except Exception as exc:
         logger.warning("dashboard_cache_read_failed", workspace_id=str(scope.workspace.pk), error_type=type(exc).__name__)
@@ -68,7 +68,8 @@ def cached_summary(scope, section, filters, compute):
     result = compute()
     if key is not None:
         try:
-            cache.set(key, result, timeout=min(CACHE_TTL_SECONDS, int(getattr(settings, "DASHBOARD_CACHE_TTL", CACHE_TTL_SECONDS))))
+            if generation(cache, scope.workspace.pk) == epoch:
+                cache.set(key, result, timeout=min(CACHE_TTL_SECONDS, int(getattr(settings, "DASHBOARD_CACHE_TTL", CACHE_TTL_SECONDS))))
         except Exception as exc:
             logger.warning("dashboard_cache_write_failed", workspace_id=str(scope.workspace.pk), error_type=type(exc).__name__)
     return result

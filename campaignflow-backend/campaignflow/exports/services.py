@@ -23,6 +23,7 @@ from .selectors import ExportSelector as Selector
 from .serializers import validate_filters
 from .storage import file_info, store_export, serve_export
 from .utils import fingerprint, json_safe
+from ..core.performance.monitoring import monitor_operation
 
 logger = structlog.get_logger(__name__)
 TERMINAL = frozenset({S.COMPLETED, S.FAILED, S.CANCELLED, S.EXPIRED})
@@ -148,6 +149,7 @@ class ExportService:
         ExportPermission.management(workspace_id=job.workspace_id, user=job.requested_by)
 
     @staticmethod
+    @monitor_operation("exports.prepare")
     def prepare(job, membership):
         workspace = membership.workspace
         if workspace.timezone != job.timezone_name:
@@ -178,6 +180,7 @@ class ExportService:
                     raise ExportStateConflict("Document table scope or schema changed. Generate a new export.")
 
     @classmethod
+    @monitor_operation("exports.run_queued")
     def run_queued(cls, *, workspace_id, job_id):
         if transaction.get_connection().in_atomic_block:
             raise RuntimeError("Export generation must run outside an atomic transaction.")
@@ -222,6 +225,7 @@ class ExportService:
         return Selector.worker_job(workspace_id, job_id)
 
     @classmethod
+    @monitor_operation("exports.complete")
     def complete(cls, *, job, token, key, size, checksum, total, manifest, summaries):
         with transaction.atomic():
             workspace, membership = lock_membership(job.workspace_id, job.requested_by)

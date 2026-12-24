@@ -2,6 +2,7 @@ import tempfile
 import uuid
 from datetime import timedelta
 import structlog
+from celery.exceptions import SoftTimeLimitExceeded
 from django.db import connection, transaction
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError, PermissionDenied, NotFound
@@ -153,6 +154,8 @@ class ReportJobService:
                         cls.discard(key)
                     except Exception:
                         logger.exception("report_file_cleanup_failed", report_id=str(pk))
+            if isinstance(exc, SoftTimeLimitExceeded):
+                raise
         return True
 
     @classmethod

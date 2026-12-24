@@ -22,6 +22,7 @@ from .constants import ZERO, PREVIEW_SIZE, MAX_TASK_SCHEDULE_DAYS, DEFAULT_WORKL
 from .selectors import DashboardSelector as S, TASK_TERMINAL, CONTENT_TERMINAL, APPROVAL_ACTIVE, date_series, status_counts
 from .permissions import DashboardPermission
 from .utils import percent, grouped_counts, group_start, rounded
+from ..core.performance.monitoring import monitor_operation
 
 TASK_FIELDS = ("id", "campaign_id", "title", "assignee_id", "required_skill_id", "priority", "status", "estimated_hours", "actual_hours", "due_at", "planned_start", "planned_end", "is_critical")
 CONTENT_FIELDS = ("id", "campaign_id", "title", "status", "platform_id", "content_format_id", "assignee_id", "publication_at", "published_at")
@@ -41,6 +42,7 @@ class DashboardService:
         return grouped_counts(date_series(queryset, field, scope, date_field=date_field), scope)
 
     @classmethod
+    @monitor_operation("dashboard.campaigns")
     def campaigns(cls, scope):
         active = S.scoped_campaigns(scope)
         all_campaigns = S.scoped_campaigns(scope, active=False)
@@ -63,11 +65,14 @@ class DashboardService:
         return {"total": total, "archived": archived, "total_including_archived": total + archived, "active": counts[Campaign.Status.ACTIVE], "completed": counts[Campaign.Status.COMPLETED], "by_status": counts, "upcoming_milestones": milestones[:PREVIEW_SIZE]}
 
     @classmethod
+    @monitor_operation("dashboard.tasks")
     def tasks(cls, scope, filters=None):
         queryset = S.tasks(scope, filters)
         open_filter = ~Q(status__in=TASK_TERMINAL)
-        counts = status_counts(queryset, "status", TaskStatus.values)
+        status_fields = {f"_status_{i}": Count("pk", filter=Q(status=value)) for i, value in enumerate(TaskStatus.values)}
+        priority_fields = {f"_priority_{i}": Count("pk", filter=Q(priority=value)) for i, value in enumerate(TaskPriority.values)}
         aggregate = S.plan_current(queryset).aggregate(
+            **status_fields, **priority_fields,
             total=Count("pk"), assigned=Count("pk", filter=Q(assignee_id__isnull=False)),
             unassigned_open=Count("pk", filter=open_filter & Q(assignee_id__isnull=True)),
             overdue=Count("pk", filter=open_filter & Q(due_at__lt=scope.as_of)),
@@ -77,23 +82,27 @@ class DashboardService:
             flagged_critical=Count("pk", filter=open_filter & Q(is_critical=True)),
             current_critical=Count("pk", filter=open_filter & Q(is_critical=True, plan_current=True)),
         )
+        counts = {value: aggregate.pop(f"_status_{i}") for i, value in enumerate(TaskStatus.values)}
+        priorities = {value: aggregate.pop(f"_priority_{i}") for i, value in enumerate(TaskPriority.values)}
         total, cancelled, completed = aggregate["total"], counts[TaskStatus.CANCELLED], counts[TaskStatus.COMPLETED]
-        aggregate.update(estimated_hours=aggregate["estimated_hours"] or ZERO, actual_hours=aggregate["actual_hours"] or ZERO, open=total - cancelled - completed, completed=completed, completion_percent=percent(completed, total - cancelled), by_status=counts, by_priority=status_counts(queryset, "priority", TaskPriority.values))
+        aggregate.update(estimated_hours=aggregate["estimated_hours"] or ZERO, actual_hours=aggregate["actual_hours"] or ZERO, open=total - cancelled - completed, completed=completed, completion_percent=percent(completed, total - cancelled), by_status=counts, by_priority=priorities)
         aggregate["due_series"] = cls.series(queryset.exclude(status=TaskStatus.CANCELLED), "due_at", scope)
         aggregate["completion_events_series"] = cls.series(S.task_completion_events(queryset), "created_at", scope)
         aggregate["upcoming_preview"] = list(S.task_bucket(queryset, scope, "upcoming").order_by("due_at", "id").values(*TASK_FIELDS)[:PREVIEW_SIZE])
         aggregate["overdue_preview"] = list(S.task_bucket(queryset, scope, "overdue").order_by("due_at", "id").values(*TASK_FIELDS)[:PREVIEW_SIZE])
         if not scope.personal:
             dependencies = S.task_dependencies(scope, queryset)
-            aggregate["dependencies"] = {"total": dependencies.count(), "blocking_edges": dependencies.exclude(task__status__in=TASK_TERMINAL).exclude(depends_on_task__status=TaskStatus.COMPLETED).count()}
+            aggregate["dependencies"] = dependencies.aggregate(total=Count("pk"), blocking_edges=Count("pk", filter=~Q(task__status__in=TASK_TERMINAL) & ~Q(depends_on_task__status=TaskStatus.COMPLETED)))
         return aggregate
 
     @classmethod
+    @monitor_operation("dashboard.content")
     def content(cls, scope, filters=None):
         queryset = S.content(scope, filters)
         open_filter = ~Q(status__in=CONTENT_TERMINAL)
-        counts = status_counts(queryset, "status", ContentStatus.values)
-        aggregate = queryset.aggregate(total=Count("pk"), overdue=Count("pk", filter=open_filter & Q(publication_at__lt=scope.as_of)), upcoming=Count("pk", filter=open_filter & Q(publication_at__gte=scope.as_of, publication_at__lt=scope.upcoming_end)), unscheduled=Count("pk", filter=open_filter & Q(publication_at__isnull=True)))
+        status_fields = {f"_status_{i}": Count("pk", filter=Q(status=value)) for i, value in enumerate(ContentStatus.values)}
+        aggregate = queryset.aggregate(**status_fields, total=Count("pk"), overdue=Count("pk", filter=open_filter & Q(publication_at__lt=scope.as_of)), upcoming=Count("pk", filter=open_filter & Q(publication_at__gte=scope.as_of, publication_at__lt=scope.upcoming_end)), unscheduled=Count("pk", filter=open_filter & Q(publication_at__isnull=True)))
+        counts = {value: aggregate.pop(f"_status_{i}") for i, value in enumerate(ContentStatus.values)}
         aggregate.update(by_status=counts, scheduled=counts[ContentStatus.SCHEDULED], published=counts[ContentStatus.PUBLISHED], publication_percent=percent(counts[ContentStatus.PUBLISHED], aggregate["total"] - counts[ContentStatus.CANCELLED]))
         aggregate["by_platform"] = list(queryset.order_by().values("platform_id", "platform__name").annotate(count=Count("pk")).order_by("platform__name", "platform_id"))
         aggregate["by_format"] = list(queryset.order_by().values("content_format_id", "content_format__name").annotate(count=Count("pk")).order_by("content_format__name", "content_format_id"))
@@ -104,6 +113,7 @@ class DashboardService:
         return aggregate
 
     @classmethod
+    @monitor_operation("dashboard.documents")
     def documents(cls, scope, filters=None):
         queryset = S.documents(scope, filters)
         counts = status_counts(queryset, "status", DocumentStatus.values)
@@ -164,6 +174,7 @@ class DashboardService:
         return result
 
     @classmethod
+    @monitor_operation("dashboard.performance")
     def performance(cls, scope, filters=None, *, strict=False):
         if scope.personal or not DashboardPermission.can_view_finance(scope.membership):
             return None
@@ -193,6 +204,7 @@ class DashboardService:
         return {"configured": True, "currency": finance.currency, "grain": grain, "date_from": scope.date_from, "date_to": end, "grouping": scope.grouping, "totals": totals, "series": series}
 
     @classmethod
+    @monitor_operation("dashboard.overview")
     def overview(cls, scope):
         if scope.personal:
             result = {"meta": cls.metadata(scope), "member_id": scope.membership.pk, "approvals": cls.approvals(scope)}

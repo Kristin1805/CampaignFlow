@@ -2,6 +2,7 @@ import logging
 from smtplib import SMTPConnectError, SMTPServerDisconnected, SMTPResponseException
 
 from celery import shared_task
+from campaignflow.core.performance.limits import MAINTENANCE_LIMITS
 from django.conf import settings
 from django.core.mail import send_mail
 
@@ -9,7 +10,7 @@ from django.core.mail import send_mail
 logger = logging.getLogger(__name__)
 
 
-@shared_task(bind=True, autoretry_for=(ConnectionError, TimeoutError, SMTPConnectError, SMTPServerDisconnected), retry_backoff=True, retry_backoff_max=300, retry_jitter=True, retry_kwargs={"max_retries": 3}, ignore_result=True)
+@shared_task(bind=True, autoretry_for=(ConnectionError, TimeoutError, SMTPConnectError, SMTPServerDisconnected), retry_backoff=True, retry_backoff_max=300, retry_jitter=True, retry_kwargs={"max_retries": 3}, ignore_result=True, **MAINTENANCE_LIMITS.as_kwargs())
 def send_workspace_invitation_email(self, *, email: str, workspace_name: str, token: str):
     frontend_url = settings.FRONTEND_URL.rstrip("/")
     invitation_url = f"{frontend_url}/invitations/{token}"

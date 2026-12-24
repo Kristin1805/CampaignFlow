@@ -12,7 +12,7 @@ class Migration(migrations.Migration):
         ("organization", "0001_initial"),
         ("campaigns", "0001_initial"),
         ("clients", "0001_initial"),
-        ("notifications", "0003_reporting_events"),
+        ("notifications", "0002_source_events"),
     ]
     operations = [
         migrations.CreateModel(

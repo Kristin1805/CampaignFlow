@@ -54,16 +54,20 @@ INSTALLED_APPS = [
     "campaignflow.imports.apps.ImportsConfig",
     "campaignflow.utm.apps.UtmConfig",
     "campaignflow.reports",
+    "campaignflow.audit",
+    "campaignflow.security.apps.SecurityConfig",
 ]
 
 MIDDLEWARE = [
-    'django.middleware.security.SecurityMiddleware',
-    'django.contrib.sessions.middleware.SessionMiddleware',
-    'django.middleware.common.CommonMiddleware',
-    'django.middleware.csrf.CsrfViewMiddleware',
-    'django.contrib.auth.middleware.AuthenticationMiddleware',
-    'django.contrib.messages.middleware.MessageMiddleware',
-    'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    "django.middleware.security.SecurityMiddleware",
+    "campaignflow.security.middleware.ApiSecurityHeadersMiddleware",
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.middleware.common.CommonMiddleware",
+    "django.middleware.csrf.CsrfViewMiddleware",
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "campaignflow.audit.middleware.AuditContextMiddleware",
+    "django.contrib.messages.middleware.MessageMiddleware",
+    "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
 
 ROOT_URLCONF = 'config.urls'
@@ -289,3 +293,9 @@ EXPORT_QUERY_BATCH_SIZE = 1000
 EXPORT_MAX_COLUMNS = 100
 
 EXPORT_MAX_WORKSHEETS = 10
+
+from campaignflow.security.settings_integration import integrate as integrate_security
+from campaignflow.core.performance.settings_integration import integrate as integrate_performance
+
+integrate_security(globals())
+integrate_performance(globals())

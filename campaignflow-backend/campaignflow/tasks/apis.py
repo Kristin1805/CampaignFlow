@@ -4,7 +4,7 @@ from rest_framework.response import Response
 
 from campaignflow.campaigns.selectors import CampaignSelector
 from campaignflow.core.apis import PrivateApi
-from campaignflow.tasks.pagination import TaskCommentPagination, TaskActivityPagination
+from campaignflow.tasks.pagination import TaskCommentPagination, TaskActivityPagination, TaskPagination
 from campaignflow.tasks.permissions import TaskBasePermission, TaskDependencyPermission, TaskStatusPermission, TaskCommentPermission
 from campaignflow.tasks.selectors import TaskSelector, TaskDependencySelector, TaskStatusSelector, TaskCommentSelector, TaskActivitySelector
 from campaignflow.tasks.services import TaskService, TaskDependencyService, TaskStatusService, TaskCommentService
@@ -45,8 +45,7 @@ class CampaignTasksApi(TaskBaseApi):
     def get(self, request, workspace_id, campaign_id, *args, **kwargs):
         membership = TaskApiPermission.get_membership(workspace_id=workspace_id, user=request.user)
 
-        campaign = CampaignSelector.get_by_id(workspace=membership.workspace, campaign_id=campaign_id)
-        if campaign is None:
+        if not CampaignSelector.exists(workspace_id=membership.workspace_id, campaign_id=campaign_id):
             raise NotFound("Campaign not found.")
 
         filters = self.validate_query(request, TaskListQuerySerializer)
@@ -54,6 +53,9 @@ class CampaignTasksApi(TaskBaseApi):
         tasks = TaskSelector.get_campaign_tasks(workspace=membership.workspace, campaign_id=campaign_id)
         if "skill" in filters:
             tasks = tasks.filter(required_skill__code=filters["skill"])
+        tasks = tasks.select_related(None).select_related("required_skill")
+        if "page" in filters or "page_size" in filters:
+            return self.paginate_queryset(request, tasks, TaskOutputSerializer, TaskPagination)
         return Response(TaskOutputSerializer(tasks, many=True).data)
 
     def post(self, request, workspace_id, campaign_id, *args, **kwargs):

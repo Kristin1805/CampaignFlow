@@ -1,7 +1,7 @@
 from rest_framework.exceptions import NotFound, ValidationError
-from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
-from rest_framework.views import APIView
+from campaignflow.core.apis import PrivateApi
+from campaignflow.security.policies import require_optimizer_workspace
 from campaignflow.optimizer.pagination import OptimizationHistoryPagination
 from campaignflow.optimizer.selectors import OptimizerSelector
 from campaignflow.optimizer.services import (
@@ -17,13 +17,9 @@ from campaignflow.optimizer.serializers import (
 )
 
 
-def get_workspace(request):
-    workspace = getattr(request, "workspace", None)
+def get_workspace(request, workspace_id=None):
+    return require_optimizer_workspace(request=request, explicit_workspace_id=workspace_id)
 
-    if workspace is None:
-        raise ValidationError({"workspace": "Workspace context is required."})
-
-    return workspace
 
 def validate_query(request, serializer_class):
     data = {}
@@ -38,12 +34,11 @@ def validate_query(request, serializer_class):
     return serializer.validated_data
 
 
-class OptimizerBaseApi(APIView):
-    permission_classes = [IsAuthenticated]
+class OptimizerBaseApi(PrivateApi):
 
     @staticmethod
-    def get_workspace(request):
-        return get_workspace(request)
+    def get_workspace(request, workspace_id=None):
+        return get_workspace(request, workspace_id)
 
     @staticmethod
     def validate_query(request, serializer_class):
@@ -74,8 +69,8 @@ class OptimizerBaseApi(APIView):
 
 class OptimizationPreviewApi(OptimizerBaseApi):
 
-    def post(self, request, campaign_id):
-        workspace = self.get_workspace(request)
+    def post(self, request, campaign_id, workspace_id=None):
+        workspace = self.get_workspace(request, workspace_id)
 
         campaign = OptimizerSelector.get_campaign(
             workspace=workspace, campaign_id=campaign_id,
@@ -138,8 +133,8 @@ class OptimizationApplyApi(OptimizerBaseApi):
             for item in edits
         ]
 
-    def post(self, request, run_id):
-        workspace = self.get_workspace(request)
+    def post(self, request, run_id, workspace_id=None):
+        workspace = self.get_workspace(request, workspace_id)
         validated_data = self.validate_input(request, OptimizationApplyInputSerializer)
 
         run = apply_optimization_run(
@@ -153,8 +148,8 @@ class OptimizationApplyApi(OptimizerBaseApi):
 
 class OptimizationHistoryApi(OptimizerBaseApi):
 
-    def get(self, request, campaign_id):
-        workspace = self.get_workspace(request)
+    def get(self, request, campaign_id, workspace_id=None):
+        workspace = self.get_workspace(request, workspace_id)
         filters = self.validate_query(request, OptimizationHistoryFilterSerializer)
 
         queryset = OptimizationHistoryService.get_history(
@@ -171,9 +166,9 @@ class OptimizationHistoryApi(OptimizerBaseApi):
 
 class OptimizationDetailsApi(OptimizerBaseApi):
 
-    def get(self, request, run_id):
+    def get(self, request, run_id, workspace_id=None):
         run = OptimizationHistoryService.get_details(
-            workspace=self.get_workspace(request),
+            workspace=self.get_workspace(request, workspace_id),
             run_id=run_id, user=request.user,
         )
 
@@ -182,8 +177,8 @@ class OptimizationDetailsApi(OptimizerBaseApi):
 
 class CampaignScheduleApi(OptimizerBaseApi):
 
-    def get(self, request, campaign_id):
-        workspace = self.get_workspace(request)
+    def get(self, request, campaign_id, workspace_id=None):
+        workspace = self.get_workspace(request, workspace_id)
         filters = self.validate_query(request, CampaignScheduleFilterSerializer)
 
         result = CampaignScheduleService.get_schedule(
@@ -196,9 +191,9 @@ class CampaignScheduleApi(OptimizerBaseApi):
 
 class CampaignCriticalPathApi(OptimizerBaseApi):
 
-    def get(self, request, campaign_id):
+    def get(self, request, campaign_id, workspace_id=None):
         result = CampaignScheduleService.get_critical_path(
-            workspace=self.get_workspace(request),
+            workspace=self.get_workspace(request, workspace_id),
             campaign_id=campaign_id, user=request.user,
         )
 
@@ -207,9 +202,9 @@ class CampaignCriticalPathApi(OptimizerBaseApi):
 
 class CampaignRiskAnalysisApi(OptimizerBaseApi):
 
-    def get(self, request, campaign_id):
+    def get(self, request, campaign_id, workspace_id=None):
         result = CampaignRiskAnalysisService.get_risk_analysis(
-            workspace=self.get_workspace(request),
+            workspace=self.get_workspace(request, workspace_id),
             campaign_id=campaign_id, user=request.user,
         )
 
