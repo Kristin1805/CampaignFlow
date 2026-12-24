@@ -22,6 +22,7 @@ def integrate_celery(settings):
         "CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP": True,
         "CELERY_TASK_TRACK_STARTED": True,
         "CELERY_RESULT_EXPIRES": 3600,
+        "EMAIL_TIMEOUT": 30,
     }
 
     for key, value in defaults.items():

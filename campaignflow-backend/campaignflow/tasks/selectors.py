@@ -6,6 +6,7 @@ from django.db.models import Count, DecimalField, Sum, Value, Q, F
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
+from campaignflow.core.performance.batches import batches
 from campaignflow.tasks.enums import TaskStatus
 from campaignflow.tasks.models import Task, TaskActivity, TaskComment, TaskDependency, TaskStatusHistory
 
@@ -57,14 +58,14 @@ class TaskSelector:
 
     @classmethod
     def get_tasks_by_ids(cls, *, workspace_id, task_ids, include_archived=False):
-        task_ids = set(task_ids)
+        result = {}
+        queryset = cls.get_scoped_queryset(workspace_id=workspace_id, include_archived=include_archived).order_by()
 
-        if not task_ids:
-            return {}
+        for batch in batches(task_ids):
+            for task in queryset.filter(id__in=batch).iterator(chunk_size=len(batch)):
+                result[str(task.id)] = task
 
-        queryset = cls.get_scoped_queryset(workspace_id=workspace_id, include_archived=include_archived).filter(id__in=task_ids).order_by()
-
-        return {str(task.id): task for task in queryset}
+        return result
 
     @classmethod
     def exists(cls, *, workspace_id, task_id, include_archived=False):

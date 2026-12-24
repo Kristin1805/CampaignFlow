@@ -45,8 +45,7 @@ class CampaignTasksApi(TaskBaseApi):
     def get(self, request, workspace_id, campaign_id, *args, **kwargs):
         membership = TaskApiPermission.get_membership(workspace_id=workspace_id, user=request.user)
 
-        campaign = CampaignSelector.get_by_id(workspace=membership.workspace, campaign_id=campaign_id)
-        if campaign is None:
+        if not CampaignSelector.exists(workspace_id=membership.workspace_id, campaign_id=campaign_id):
             raise NotFound("Campaign not found.")
 
         filters = self.validate_query(request, TaskListQuerySerializer)

@@ -20,6 +20,7 @@ from .models import FinanceSettings, ExpenseCategory, Expense, MemberHourlyRate,
 from .permissions import FinancePermission
 from .selectors import FinanceSelector as S, BudgetSelector, PerformanceSelector, one
 from .utils import fingerprint, json_safe, labor_cost
+from ..core.performance.monitoring import monitor_operation
 
 logger = structlog.get_logger(__name__)
 EXPENSE_FIELDS = frozenset({"category_id", "task_id", "content_item_id", "external_reference", "title", "description", "planned_amount", "actual_amount", "planned_on", "incurred_on"})
@@ -491,6 +492,7 @@ class PerformanceService:
         return set_archive(obj, archived=archived, user=user, fields=PERFORMANCE_SNAPSHOT, target_type=T.PERFORMANCE)
 
     @staticmethod
+    @monitor_operation("analytics.summary")
     def summary(*, workspace, finance, filters):
         filters = dict(filters)
         today = local_today(workspace)
@@ -503,6 +505,7 @@ class PerformanceService:
 
 class FinanceDashboardService:
     @staticmethod
+    @monitor_operation("analytics.budget_overview")
     def budget_overview(*, workspace, finance, filters):
         """Aggregate all active campaigns in the requested scope without loading rows."""
         from django.db.models import Sum, Count
@@ -519,6 +522,7 @@ class FinanceDashboardService:
         return {"currency": finance.currency, "campaign_count": totals["campaign_count"], "budget_count": totals["budget_count"], "configured_budget_sum": totals["budget"], **budget_result(budget=budget, planned_expenses=expenses["planned"] or ZERO, actual_expenses=expenses["actual"] or ZERO, estimated_labor=labor["estimated"], actual_labor=labor["actual"], unpriced_estimated_hours=labor["unpriced_estimated"], unpriced_actual_hours=labor["unpriced_actual"])}
 
     @staticmethod
+    @monitor_operation("analytics.expense_overview")
     def expense_overview(*, workspace, finance, filters):
         from django.db.models import Sum, F, DateField
         from django.db.models.functions import TruncWeek, TruncMonth
@@ -535,5 +539,6 @@ class FinanceDashboardService:
         for key, amount, date_field in (("planned", "planned_amount", "planned_on"), ("actual", "actual_amount", "incurred_on")):
             source = qs.filter(**{date_field + "__range": (start, end), amount + "__isnull": False})
             period = TruncWeek(date_field, output_field=DateField()) if grouping == "week" else TruncMonth(date_field, output_field=DateField()) if grouping == "month" else F(date_field)
-            results[key] = {"total": source.aggregate(total=Sum(amount))["total"] or ZERO, "series": list(source.annotate(period=period).values("period").annotate(amount=Sum(amount)).order_by("period")), "categories": list(source.values("category_id", "category__name", "category__kind").annotate(amount=Sum(amount)).order_by("category__name", "category_id"))}
+            categories = list(source.values("category_id", "category__name", "category__kind").annotate(amount=Sum(amount)).order_by("category__name", "category_id"))
+            results[key] = {"total": sum((row["amount"] for row in categories), ZERO), "series": list(source.annotate(period=period).values("period").annotate(amount=Sum(amount)).order_by("period")), "categories": categories}
         return {"currency": finance.currency, "date_from": start, "date_to": end, "grouping": grouping, "includes_task_labor": False, **results}

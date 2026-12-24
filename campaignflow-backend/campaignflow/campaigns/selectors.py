@@ -2,6 +2,7 @@ from django.db.models import QuerySet
 
 from campaignflow.campaigns.models import Campaign
 from campaignflow.campaigns.constants import CAMPAIGN_ORDERING_FIELDS, CAMPAIGN_DEFAULT_ORDERING
+from campaignflow.core.performance.batches import batches
 
 
 class CampaignSelector:
@@ -58,14 +59,14 @@ class CampaignSelector:
 
     @classmethod
     def get_campaigns_by_ids(cls, *, workspace_id, campaign_ids, include_archived=False) -> dict[str, Campaign]:
-        campaign_ids = set(campaign_ids)
+        result = {}
+        queryset = cls.get_scoped_queryset(workspace_id=workspace_id, include_archived=include_archived).order_by()
 
-        if not campaign_ids:
-            return {}
+        for batch in batches(campaign_ids):
+            for campaign in queryset.filter(id__in=batch).iterator(chunk_size=len(batch)):
+                result[str(campaign.id)] = campaign
 
-        queryset = cls.get_scoped_queryset(workspace_id=workspace_id, include_archived=include_archived).filter(id__in=campaign_ids).order_by()
-
-        return {str(campaign.id): campaign for campaign in queryset}
+        return result
 
     @classmethod
     def exists(cls, *, workspace_id, campaign_id, include_archived=False) -> bool:

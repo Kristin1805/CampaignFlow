@@ -20,6 +20,9 @@ from .parsers import safe_filename, copy_source, inspect_file, read_sheet
 from .permissions import ImportPermission
 from .planner import ImportPlanner, plan_digest, summary, row_dict, error_detail
 from .selectors import ImportSelector as S
+from ..core.performance.batches import bulk_create_batched
+from ..core.performance.monitoring import monitor_operation
+from campaignflow.dashboard.cache import invalidate_workspace
 
 logger = structlog.get_logger(__name__)
 
@@ -140,6 +143,7 @@ class ImportService:
             }
 
     @classmethod
+    @monitor_operation("imports.validate")
     def validate(cls, *, workspace_id, user, job_id, expected_revision, config):
         ImportPermission.management(workspace_id=workspace_id, user=user)
         job = S.job(workspace_id, job_id)
@@ -169,9 +173,9 @@ class ImportService:
             job.executed_by = None
             job.queued_at = None
             job.finished_at = None
-            ImportRow.objects.bulk_create([
-                ImportRow(job=job, preview_revision=job.preview_revision, **row_dict(row)) for row in rows
-            ], batch_size=DB_BATCH_SIZE)
+            bulk_create_batched(ImportRow,
+                                (ImportRow(job=job, preview_revision=job.preview_revision, **row_dict(row)) for row in
+                                 rows), batch_size=DB_BATCH_SIZE)
             job.save(update_fields=["preview_revision", "config", "target_schema_revision", "plan_digest",
                                     "summary", "status", "error", "executed_by", "queued_at", "finished_at", "updated_at"])
             log_event("import_validated", job)
@@ -208,6 +212,7 @@ class ImportService:
         return job
 
     @classmethod
+    @monitor_operation("imports.run_queued")
     def run_queued(cls, *, workspace_id, job_id):
         # Only worker/internal usage. All data writes and completed state share
         # one transaction; worker crash -> DB rollback -> job remains queued.
@@ -243,6 +248,7 @@ class ImportService:
                         table=table, rows=saved, user=job.executed_by,
                     )
                     ImportRow.objects.bulk_update(changes, ["result_id"], batch_size=DB_BATCH_SIZE)
+                invalidate_workspace(workspace_id)
                 job.status = ImportStatus.COMPLETED
                 job.summary = {**job.summary, "imported": len(changes)}
                 job.error = ""

@@ -94,8 +94,7 @@ class TaskApprovalSelector:
         if reviewer_id is not None:
             queryset = queryset.filter(reviewer_id=reviewer_id)
 
-        return queryset.select_related("task", "requested_by", "reviewer__user").order_by(*cls.DEFAULT_ORDERING)
-
+        return queryset.select_related("task", "requested_by", "reviewer__user", "decided_by").order_by(*cls.DEFAULT_ORDERING)
 
 class ClientReviewerAccessSelector:
     RELATED_FIELDS = ("client", "member__user", "granted_by")

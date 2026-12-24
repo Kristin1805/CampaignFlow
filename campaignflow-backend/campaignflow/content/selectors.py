@@ -17,6 +17,7 @@ from campaignflow.content.models import (
     ContentItem, ContentPlatform, ContentFormat,
     ContentStatusHistory, PostingPlanPreference,
 )
+from campaignflow.core.performance.batches import batches
 from campaignflow.organization.models import WorkspaceMember
 from campaignflow.tasks.models import Task
 
@@ -57,15 +58,35 @@ class ContentSelector:
 
     @staticmethod
     def get_campaigns_by_ids(*, workspace, campaign_ids):
-        return Campaign.objects.filter(workspace=workspace, is_archived=False, id__in=campaign_ids).select_related("workspace").in_bulk()
+        result = {}
+        queryset = Campaign.objects.filter(workspace=workspace, is_archived=False).select_related("workspace")
+
+        for batch in batches(campaign_ids):
+            result.update(queryset.in_bulk(batch))
+
+        return result
 
     @staticmethod
     def get_assignable_members_by_ids(*, workspace, member_ids):
-        return WorkspaceMember.objects.filter(workspace=workspace, user__is_active=True, id__in=member_ids).filter(role__in=(WorkspaceMember.Role.ADMIN, WorkspaceMember.Role.MANAGER, WorkspaceMember.Role.MEMBER)).select_related("user").in_bulk()
+        result = {}
+        queryset = WorkspaceMember.objects.filter(workspace=workspace, user__is_active=True,
+                                                  role__in=(WorkspaceMember.Role.ADMIN, WorkspaceMember.Role.MANAGER,
+                                                            WorkspaceMember.Role.MEMBER)).select_related("user")
+
+        for batch in batches(member_ids):
+            result.update(queryset.in_bulk(batch))
+
+        return result
 
     @staticmethod
     def get_related_tasks_by_ids(*, workspace, task_ids):
-        return Task.objects.filter(campaign__workspace=workspace, campaign__is_archived=False, id__in=task_ids).in_bulk()
+        result = {}
+        queryset = Task.objects.filter(campaign__workspace=workspace, campaign__is_archived=False)
+
+        for batch in batches(task_ids):
+            result.update(queryset.in_bulk(batch))
+
+        return result
 
     @classmethod
     def get_reference_content_items(cls, *, workspace, content_ids, fields=None):
