@@ -23,8 +23,10 @@ EVENT_CATEGORY = {
     **dict.fromkeys((E.COMMENT, E.REPLY, E.MENTION), C.COMMENTS),
     **dict.fromkeys((E.MEDIA_READY, E.MEDIA_FAILED), C.MEDIA),
     E.MEMBER_JOINED: C.ORGANIZATION,
+    E.REPORT_READY: C.REPORTS,
+    E.REPORT_FAILED: C.REPORTS,
 }
 
-# Default: in-app for all categories; email for approval activity only.
-DEFAULT_EMAIL_MODE = {C.APPROVALS: EmailMode.IMMEDIATE}
+# Default: in-app for all categories; email for approval and report activity.
+DEFAULT_EMAIL_MODE = {C.APPROVALS: EmailMode.IMMEDIATE, C.REPORTS: EmailMode.IMMEDIATE}
 PREFERENCE_EMAIL_MODES = (EmailMode.OFF, EmailMode.IMMEDIATE, EmailMode.DAILY, EmailMode.WEEKLY)
