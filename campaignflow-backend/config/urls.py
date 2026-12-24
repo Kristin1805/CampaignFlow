@@ -22,4 +22,5 @@ urlpatterns = [
     path("api/", include("campaignflow.imports.urls")),
     path("api/", include("campaignflow.reports.urls")),
     path("api/", include("campaignflow.calendar_app.urls")),
+    path("api/", include("campaignflow.audit.urls")),
 ]
