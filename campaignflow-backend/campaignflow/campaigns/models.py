@@ -64,6 +64,7 @@ class Campaign(models.Model):
         ordering = ["-created_at", "id"]
 
         indexes = [
+            models.Index(fields=['workspace', 'is_archived', 'status', '-created_at', 'id'], name='campaign_ws_status_date_idx'),
             models.Index(fields=["workspace", "is_archived", "status"], name="campaign_ws_status_idx",),
             models.Index(fields=["workspace", "is_archived", "-created_at", "id"], name="campaign_ws_history_idx",),
             models.Index(fields=["workspace", "client", "is_archived"], name="campaign_ws_client_idx",),

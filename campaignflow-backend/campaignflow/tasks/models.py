@@ -36,6 +36,7 @@ class Task(models.Model):
         ordering = ["created_at", "id"]
 
         indexes = [
+            models.Index(fields=['campaign', 'due_at', 'id'], name='task_campaign_due_idx'),
             models.Index(fields=["campaign", "status"], name="task_campaign_status_idx"),
             models.Index(fields=["campaign", "created_at", "id"], name="task_campaign_created_idx"),
             models.Index(fields=["assignee", "status"], name="task_assignee_status_idx"),

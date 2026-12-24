@@ -1,4 +1,3 @@
-# Proposed routes: retain your existing URL patterns if they differ.
 from django.urls import path
 
 from campaignflow.optimizer.apis import (
@@ -26,3 +25,14 @@ urlpatterns = [
     path(f"{CAMPAIGN_PREFIX}critical-path/", CampaignCriticalPathApi.as_view(), name="campaign-critical-path"),
     path(f"{CAMPAIGN_PREFIX}risk/", CampaignRiskAnalysisApi.as_view(), name="campaign-risk-analysis"),
 ]
+
+
+# Canonical scoped routes; legacy paths above remain compatible with validated
+# server-side request.workspace context. No workspace header is trusted here.
+WORKSPACE_PREFIX = "workspaces/<uuid:workspace_id>/"
+scoped_urlpatterns = [
+    path(WORKSPACE_PREFIX + str(pattern.pattern), pattern.callback,
+         name="workspace-" + pattern.name)
+    for pattern in urlpatterns
+]
+urlpatterns += scoped_urlpatterns

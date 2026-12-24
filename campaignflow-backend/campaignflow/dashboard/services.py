@@ -85,7 +85,7 @@ class DashboardService:
         aggregate["overdue_preview"] = list(S.task_bucket(queryset, scope, "overdue").order_by("due_at", "id").values(*TASK_FIELDS)[:PREVIEW_SIZE])
         if not scope.personal:
             dependencies = S.task_dependencies(scope, queryset)
-            aggregate["dependencies"] = {"total": dependencies.count(), "blocking_edges": dependencies.exclude(task__status__in=TASK_TERMINAL).exclude(depends_on_task__status=TaskStatus.COMPLETED).count()}
+            aggregate["dependencies"] = dependencies.aggregate(total=Count("pk"), blocking_edges=Count("pk", filter=~Q(task__status__in=TASK_TERMINAL) & ~Q(depends_on_task__status=TaskStatus.COMPLETED)))
         return aggregate
 
     @classmethod

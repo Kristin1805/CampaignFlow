@@ -58,6 +58,9 @@ class TaskInputSerializer(serializers.Serializer):
 
 
 class TaskListQuerySerializer(StrictSerializer):
+    from campaignflow.tasks.constants import TASK_MAX_PAGE_SIZE
+    page = serializers.IntegerField(min_value=1, required=False)
+    page_size = serializers.IntegerField(min_value=1, max_value=TASK_MAX_PAGE_SIZE, required=False)
     skill = serializers.CharField(required=False, allow_blank=False, max_length=100)
 
 

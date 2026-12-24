@@ -60,7 +60,7 @@ def cached_summary(scope, section, filters, compute):
             value = cache.get(key, MISS)
             # Backends can deserialize a different sentinel instance; our
             # values are always dicts, so do not depend on object identity.
-            if isinstance(value, dict):
+            if isinstance(value, dict) and generation(cache, scope.workspace.pk) == epoch:
                 return value
     except Exception as exc:
         logger.warning("dashboard_cache_read_failed", workspace_id=str(scope.workspace.pk), error_type=type(exc).__name__)
