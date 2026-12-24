@@ -10,6 +10,7 @@ class NotificationCategory(models.TextChoices):
     COMMENTS = "comments", "Comments and mentions"
     MEDIA = "media", "Media"
     ORGANIZATION = "organization", "Organization"
+    REPORTS = "reports", "Reports"
 
 
 class ResourceType(models.TextChoices):
@@ -24,6 +25,7 @@ class ResourceType(models.TextChoices):
     TASK_COMMENT = "task_comment", "Task comment"
     MEDIA = "media", "Media version"
     MEMBERSHIP = "membership", "Workspace membership"
+    REPORT = "report", "Report"
 
 
 class EventType(models.TextChoices):
@@ -54,6 +56,8 @@ class EventType(models.TextChoices):
     MEDIA_READY = "media_ready", "Media preview ready"
     MEDIA_FAILED = "media_failed", "Media preview failed"
     MEMBER_JOINED = "member_joined", "Workspace member joined"
+    REPORT_READY = "report_ready", "Report ready"
+    REPORT_FAILED = "report_failed", "Report generation failed"
 
 
 class Audience(models.TextChoices):

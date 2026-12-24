@@ -87,6 +87,9 @@ class RecipientSelector:
         target_id = event.resource_id
         if kind == R.MEMBERSHIP and et == E.MEMBER_JOINED:
             result = members.filter(pk=target_id, pk__in=[event.recipient_hint])
+        elif kind == R.REPORT:
+            from campaignflow.reports.selectors import ReportSelector
+            result = ReportSelector.notification_recipients(event)
         elif kind == R.TASK:
             tasks = S.tasks(ws).filter(pk=target_id, assignee_id=event.recipient_hint)
             if et in (E.TASK_DUE, E.TASK_OVERDUE):

@@ -1,0 +1,40 @@
+from .enums import ReportType as T, ReportSection as S, ReportStatus
+
+DEFAULT_SECTIONS = {
+    T.CAMPAIGN: (S.CAMPAIGNS, S.TASKS, S.CONTENT, S.APPROVALS, S.PERFORMANCE),
+    T.CLIENT: (S.CAMPAIGNS, S.TASKS, S.CONTENT, S.APPROVALS, S.PERFORMANCE),
+    T.TEAM: (S.TASKS, S.TEAM),
+    T.CONTENT: (S.CONTENT, S.PERFORMANCE),
+    T.FINANCE: (S.FINANCE, S.PERFORMANCE),
+    T.APPROVAL: (S.APPROVALS,),
+    T.WORKSPACE: (S.CAMPAIGNS, S.TASKS, S.CONTENT, S.DOCUMENTS, S.APPROVALS, S.FINANCE, S.PERFORMANCE),
+}
+CLIENT_SECTIONS = frozenset((S.CAMPAIGNS, S.TASKS, S.CONTENT, S.APPROVALS, S.PERFORMANCE))
+CLIENT_TYPES = frozenset((T.CLIENT, T.CAMPAIGN, T.CONTENT, T.APPROVAL))
+ACTIVE = (ReportStatus.QUEUED, ReportStatus.RUNNING)
+MAX_REPORT_DAYS = 366
+MAX_TEAM_DAYS = 90
+MAX_RECIPIENTS = 100
+MAX_ACTIVE_RUNS = 10
+MAX_TEMPLATES = 200
+MAX_SCHEDULES = 200
+MAX_ATTEMPTS = 3
+MAX_MANUAL_RETRIES = 3
+LEASE_SECONDS = 900
+DEFAULT_FILE_RETENTION_DAYS = 90
+MAX_SNAPSHOT_BYTES = 5 * 1024 * 1024
+MAX_LOGO_BYTES = 256 * 1024
+MAX_LOGO_SOURCE_BYTES = 10 * 1024 * 1024
+MAX_LOGO_PIXELS = 4_000_000
+MAX_ROWS = 5_000
+MAX_CAMPAIGNS = 2_000
+MAX_TEAM_MEMBERS = 500
+MAX_FILE_BYTES = 30 * 1024 * 1024
+PAGE_SIZE = 25
+MAX_PAGE_SIZE = 100
+SCHEDULE_BATCH = 20
+WORKER_BATCH = 3
+MAX_SCHEDULE_CATCHUP_DAYS = 35
+MIME_TYPES = {"pdf": "application/pdf", "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "csv": "text/csv; charset=utf-8"}
+CLIENT_PERFORMANCE_FIELDS = ("record_count", "impressions", "reported_reach_sum", "clicks", "engagements", "conversions", "ctr_percent", "conversion_rate_percent", "engagement_rate_percent")
+INTERNAL_PERFORMANCE_FIELDS = CLIENT_PERFORMANCE_FIELDS + ("ad_spend", "revenue", "attributed_cost", "cpc", "cpm", "cpa", "roas", "roi_percent")

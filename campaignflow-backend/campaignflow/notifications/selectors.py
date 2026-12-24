@@ -92,6 +92,10 @@ class NotificationSelector:
         comments = Comment.objects.filter(thread_id__in=ids(threads), is_deleted=False)
         allowed |= Q(event__resource_type=R.COMMENT, event__resource_id__in=ids(comments))
 
+        from campaignflow.reports.selectors import ReportSelector
+        reports = ReportSelector.visible_runs(membership)
+        allowed |= Q(event__resource_type=R.REPORT, event__event_type=E.REPORT_READY, event__resource_id__in=ids(reports.filter(status__in=("ready", "expired"))))
+        allowed |= Q(event__resource_type=R.REPORT, event__event_type=E.REPORT_FAILED, event__resource_id__in=ids(reports.filter(status="failed")))
         if guest:
             return base.filter(allowed).filter(event__audience__in=(Audience.CLIENT_ALLOWED, Audience.PERSONAL))
 
