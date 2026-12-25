@@ -1,0 +1,61 @@
+.cf-task-page,.cf-task-results,.cf-task-form,.cf-task-card,.cf-task-panel-content,.cf-task-reference {min-width:0}
+.cf-task-results,.cf-task-form,.cf-task-card,.cf-task-panel-content,.cf-task-reference,.cf-task-comments {display:grid;gap:var(--cf-space-3)}
+.cf-task-inline-form {display:flex;align-items:flex-end;gap:var(--cf-space-3);flex-wrap:wrap}
+.cf-task-inline-form>.cf-field {flex:1;min-width:min(100%,14rem)}
+.cf-task-pager,.cf-task-header,.cf-task-comment-header {display:flex;justify-content:space-between;align-items:center;gap:var(--cf-space-2);flex-wrap:wrap}
+.cf-task-form-card {width:min(100%,54rem)}
+.cf-task-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--cf-space-3);align-items:start}
+.cf-task-reference {padding:var(--cf-space-3);border:1px solid var(--cf-border-subtle);border-radius:var(--cf-radius-md)}
+.cf-task-reference .cf-button {min-height:2rem;font-size:var(--cf-font-xs)}
+.cf-task-results .cf-table,.cf-task-panel-content .cf-table {min-width:38rem}
+.cf-task-name {display:grid;gap:var(--cf-space-1);min-width:12rem;max-width:22rem;overflow-wrap:anywhere}
+.cf-task-metadata {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr));gap:var(--cf-space-3);margin:0}
+.cf-task-metadata div {display:grid;gap:var(--cf-space-1);padding:var(--cf-space-3);background:var(--cf-background);border-radius:var(--cf-radius-md)}
+.cf-task-metadata dt {font-size:var(--cf-font-xs);color:var(--cf-muted)}
+.cf-task-metadata dd {margin:0;font-weight:var(--cf-weight-semibold);overflow-wrap:anywhere}
+.cf-task-description p,.cf-task-comment-content p {white-space:pre-wrap;overflow-wrap:anywhere}
+.cf-task-comment {display:grid;gap:var(--cf-space-2);border:1px solid var(--cf-border-subtle);padding:var(--cf-space-3);border-radius:var(--cf-radius-md)}
+.cf-task-comment-header {overflow-wrap:anywhere}
+.cf-task-page [aria-live]:empty {display:none}
+@media (max-width:560px){.cf-task-grid{grid-template-columns:1fr}.cf-task-inline-form{align-items:stretch}.cf-task-inline-form>.cf-field{flex-basis:100%}}
+
+/* Compact, editable task cells. Use CampaignFlow's own colors and component tokens. */
+.cf-task-quick-control {
+    font:inherit; font-size:var(--cf-font-sm); max-width:100%;
+    cursor:pointer; transition:background var(--cf-transition),border-color var(--cf-transition);
+}
+.cf-task-quick-control:disabled {cursor:default;opacity:.65}
+.cf-task-quick-control:focus-visible {outline:2px solid var(--cf-focus);outline-offset:2px}
+.cf-task-quick-select {
+    border:1px solid transparent;border-radius:var(--cf-radius-full);
+    padding:.3rem .6rem;min-height:1.9rem;font-weight:var(--cf-weight-semibold);
+    background-color:var(--cf-secondary);color:var(--cf-text);
+}
+.cf-task-quick-select:not(:disabled):hover {border-color:currentColor}
+.cf-task-quick-select--neutral {background-color:var(--cf-secondary);color:var(--cf-muted)}
+.cf-task-quick-select--info {background-color:var(--cf-info-bg);color:var(--cf-info)}
+.cf-task-quick-select--success {background-color:var(--cf-success-bg);color:var(--cf-success)}
+.cf-task-quick-select--warning {background-color:var(--cf-warning-bg);color:var(--cf-warning)}
+.cf-task-quick-select--danger {background-color:var(--cf-danger-bg);color:var(--cf-danger)}
+.cf-task-quick-select option {background:var(--cf-surface);color:var(--cf-text)}
+.cf-task-quick-button {
+    display:inline-flex;align-items:center;justify-content:space-between;gap:var(--cf-space-2);
+    border:1px solid transparent;background:transparent;color:var(--cf-text);
+    border-radius:var(--cf-radius-sm);padding:.3rem .35rem;min-height:1.9rem;text-align:left;
+}
+.cf-task-quick-button:not(:disabled):hover,.cf-task-quick-button[aria-expanded=true] {border-color:var(--cf-border);background:var(--cf-background)}
+.cf-task-quick-value {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:15rem}
+.cf-task-quick-assignee .cf-task-quick-value,.cf-task-quick-readonly {max-width:11rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-block}
+.cf-task-quick-chevron {color:var(--cf-muted);font-weight:var(--cf-weight-semibold);line-height:1;flex-shrink:0}
+.cf-task-quick-editor {
+    position:fixed;z-index:var(--cf-z-toast);box-sizing:border-box;
+    background:var(--cf-surface);color:var(--cf-text);border:1px solid var(--cf-border-subtle);
+    border-radius:var(--cf-radius-lg);box-shadow:var(--cf-shadow-lg);
+    padding:var(--cf-space-4);overflow:auto;
+}
+.cf-task-quick-editor:focus {outline:none}
+.cf-task-quick-head {display:flex;justify-content:space-between;align-items:center;gap:var(--cf-space-2);margin-bottom:var(--cf-space-3)}
+.cf-task-quick-head h3 {margin:0;font-size:var(--cf-font-lg);font-weight:var(--cf-weight-semibold)}
+.cf-task-quick-form {display:grid;gap:var(--cf-space-3)}
+.cf-task-quick-editor .cf-task-reference {padding:0;border:0}
+.cf-task-inline-feedback {display:grid;gap:var(--cf-space-2)}

@@ -8,6 +8,13 @@ from django.db import models
 class UserManager(BaseUserManager):
     use_in_migrations = True
 
+    @staticmethod
+    def normalize_required_field(value, field_name):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{field_name} is required.")
+
+        return value.strip()
+
     def create_user(
         self,
         email,
@@ -73,6 +80,8 @@ class UserManager(BaseUserManager):
             password=password,
             **extra_fields,
         )
+
+
 
 
 class User(AbstractUser):
