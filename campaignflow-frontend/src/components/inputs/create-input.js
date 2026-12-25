@@ -5,7 +5,7 @@ export function createInput({ id, name, label, type = 'text', value = '', placeh
     const textarea = type === 'textarea';
     const control = el(textarea ? 'textarea' : 'input', { className: 'cf-input', attrs: {
         id, name, placeholder, required, disabled, autocomplete,
-        type: textarea ? null : choice(type, ['text', 'email', 'password', 'number', 'search', 'tel', 'url', 'date'], 'text'),
+        type: textarea ? null : choice(type, ['text', 'email', 'password', 'number', 'search', 'tel', 'url', 'date', 'datetime-local'], 'text'),
         rows: textarea ? rows : null, min, max, step, maxlength: maxLength
     } });
     control.value = value ?? '';

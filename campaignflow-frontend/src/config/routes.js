@@ -22,12 +22,15 @@ export const routes = [
     { name:'workspace-detail',path:'/organizations/:workspaceId',title:'Agency details',meta:{requiresAuth:true,requiresWorkspace:true,navigation:'organizations'},load:()=>import('../pages/organizations/workspace-detail-page.js') },
     { name:'invitation-accept',path:'/invitations/accept',title:'Accept invitation',meta:{requiresAuth:true,layout:'onboarding'},load:()=>import('../pages/organizations/accept-invitation-page.js') },
     { name:'invitation-intake',path:'/invitations/:token',title:'Invitation',meta:{},load:()=>import('../pages/organizations/invitation-intake-page.js') },
+    { name:'campaign-new',path:'/campaigns/new',title:'New campaign',meta:{requiresAuth:true,requiresWorkspace:true,navigation:'campaigns',guards:['campaign-view','campaign-manage']},load:()=>import('../pages/campaigns/new-campaign-page.js') },
+    { name:'campaign-detail',path:'/campaigns/:campaignId',title:'Campaign details',meta:{requiresAuth:true,requiresWorkspace:true,navigation:'campaigns',guards:['campaign-view']},load:()=>import('../pages/campaigns/campaign-detail-page.js') },
+    { name:'campaign-edit',path:'/campaigns/:campaignId/edit',title:'Edit campaign',meta:{requiresAuth:true,requiresWorkspace:true,navigation:'campaigns',guards:['campaign-view','campaign-manage']},load:()=>import('../pages/campaigns/edit-campaign-page.js') },
     { name:'client-new',path:'/clients/new',title:'New client',meta:{requiresAuth:true,requiresWorkspace:true,navigation:'clients',guards:['client-view','client-manage']},load:()=>import('../pages/clients/new-client-page.js') },
     { name:'client-detail',path:'/clients/:clientId',title:'Client details',meta:{requiresAuth:true,requiresWorkspace:true,navigation:'clients',guards:['client-view']},load:()=>import('../pages/clients/client-detail-page.js') },
     { name:'client-edit',path:'/clients/:clientId/edit',title:'Edit client',meta:{requiresAuth:true,requiresWorkspace:true,navigation:'clients',guards:['client-view','client-manage']},load:()=>import('../pages/clients/edit-client-page.js') },
     ...NAV_ITEMS.map(item => ({
         name: item.name, path: item.path, title: item.label,
-        meta: { requiresAuth: true, requiresWorkspace: true, ...(item.name === 'organizations' ? { guards: ['agency-settings'] } : item.name === 'clients' ? { guards: ['client-view'] } : {}) },
+        meta: { requiresAuth: true, requiresWorkspace: true, ...(item.name === 'organizations' ? { guards: ['agency-settings'] } : item.name === 'clients' ? { guards: ['client-view'] } : item.name === 'campaigns' ? { guards: ['campaign-view'] } : {}) },
         load: modules[item.name]
     }))
 ];

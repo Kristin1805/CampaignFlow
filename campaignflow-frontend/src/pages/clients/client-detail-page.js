@@ -18,6 +18,7 @@ export function mount(context) {
     let busy = false;
     root.replaceChildren(el('div', { className: 'cf-page cf-client-page' }, heading, feedback, body));
     const setHeading = (title, state) => heading.replaceChildren(pageHeading({ title, actions: [clientAction('Back to clients', back),
+        state && clientAction('View campaigns', context.link('campaigns', { query: { client_id: state.id } })),
         canManage && state && !state.is_archived && clientAction('Edit client', clientLink(context, 'client-edit', id), 'primary')] }));
     async function mutate(record, button) {
         if (busy || !access.active()) return;
