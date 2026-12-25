@@ -12,9 +12,11 @@ import { createAuthController } from '../auth/auth-controller.js';
 import { createSessionMonitor } from '../auth/session-monitor.js';
 import { authenticationGuard } from '../guards/auth-guard.js';
 import { guestGuard } from '../guards/guest-guard.js';
+import { workspaceApi } from '../services/workspaces.js';
+import { createWorkspaceController, INITIAL_WORKSPACE_DIRECTORY } from '../workspace/workspace-controller.js';
 
-export function createApp({ root = document.querySelector('#app'), routeDefinitions = routes, platform, view, onError, authenticationApi = authApi } = {}) {
-    const store = createStore({ auth: INITIAL_AUTH_STATE, workspace: INITIAL_WORKSPACE_STATE });
+export function createApp({ root = document.querySelector('#app'), routeDefinitions = routes, platform, view, onError, authenticationApi = authApi, workspacesApi = workspaceApi } = {}) {
+    const store = createStore({ auth: INITIAL_AUTH_STATE, workspace: INITIAL_WORKSPACE_STATE, workspaceDirectory: INITIAL_WORKSPACE_DIRECTORY });
     const preferences = createPreferences();
     let router, monitor, unsubscribe = null;
     let started = false, disposed = false;
@@ -23,7 +25,11 @@ export function createApp({ root = document.querySelector('#app'), routeDefiniti
         onExternalChange: () => { if (started && !disposed) void router.refresh(); },
         onMutationSuccess: () => monitor?.announce()
     });
-    router = createRouter({ routes: routeDefinitions, platform: platform || createBrowserPlatform(), view: view || createAppView(root), store, preferences, auth, onError });
+    const workspace = createWorkspaceController({
+        store, api: workspacesApi,
+        onContextChange: () => { if (started && !disposed) void router.refresh(); }
+    });
+    router = createRouter({ routes: routeDefinitions, platform: platform || createBrowserPlatform(), view: view || createAppView(root, { store, preferences, auth, workspace }), store, preferences, auth, workspace, onError });
     router.registerGuard('authentication', authenticationGuard);
     router.registerGuard('guest', guestGuard);
     monitor = createSessionMonitor({ auth });
@@ -47,8 +53,9 @@ export function createApp({ root = document.querySelector('#app'), routeDefiniti
         unsubscribe?.();
         router.stop();
         auth.dispose();
+        workspace.dispose();
         store.reset();
     }
 
-    return Object.freeze({ store, preferences, router, auth, start, stop });
+    return Object.freeze({ store, preferences, router, auth, workspace, start, stop });
 }

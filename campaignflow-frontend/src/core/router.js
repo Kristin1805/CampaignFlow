@@ -7,7 +7,7 @@ export function classifyError(error) {
     return 500;
 }
 
-export function createRouter({ routes, platform, view, store, preferences, auth, onError = error => console.error('CampaignFlow navigation failed', error?.name || 'Error'), maxRedirects = 8 }) {
+export function createRouter({ routes, platform, view, store, preferences, auth, workspace, onError = error => console.error('CampaignFlow navigation failed', error?.name || 'Error'), maxRedirects = 8 }) {
     const matcher = createRouteMatcher(routes);
     const guards = new Map();
     const before = new Set();
@@ -88,7 +88,7 @@ export function createRouter({ routes, platform, view, store, preferences, auth,
         current = null;
         previous?.dispose();
         if (!scope.active() || activeScope !== scope) { scope.dispose(); return { status: 'stale' }; }
-        view.loading();
+        view.loading({ route: matcher.match(url.pathname)?.route });
         try {
             const visited = new Set();
             let redirects = 0;
@@ -102,7 +102,7 @@ export function createRouter({ routes, platform, view, store, preferences, auth,
                 const { route, params } = match;
                 const routeContext = Object.freeze({
                     route, params, query: new URLSearchParams(url.search), hash: url.hash,
-                    url: destination, scope, signal: scope.signal, store, preferences, auth, resolve,
+                    url: destination, scope, signal: scope.signal, store, preferences, auth, workspace, resolve,
                     navigate, link: matcher.path, refresh
                 });
                 const decision = await checkGuards(routeContext);
@@ -122,7 +122,7 @@ export function createRouter({ routes, platform, view, store, preferences, auth,
                 const page = await route.load();
                 if (!scope.active()) return { status: 'stale' };
                 if (typeof page?.mount !== 'function') throw new TypeError('Page module must export mount(context)');
-                const host = view.page();
+                const host = view.page(routeContext);
                 const context = Object.freeze({ ...routeContext, root: host });
                 const cleanup = await page.mount(context);
                 if (typeof cleanup === 'function') scope.onCleanup(cleanup);

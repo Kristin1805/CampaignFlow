@@ -6,6 +6,7 @@ import './styles/components.css';
 import './styles/ui.css';
 import './styles/routing.css';
 import './styles/auth.css';
+import './styles/app-shell.css';
 import { createApp } from './core/app.js';
 
 document.documentElement.classList.add('cf-ui');

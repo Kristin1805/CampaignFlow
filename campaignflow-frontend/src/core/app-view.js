@@ -1,24 +1,48 @@
 import { createSpinner } from '../components/ui.js';
 import { el } from '../utils/ui-dom.js';
 import { createRouteError, errorTitle } from '../pages/errors/error-page.js';
+import { createAppShell } from '../components/layouts/app-shell.js';
 
-export function createAppView(root) {
+export function createAppView(root, dependencies = {}) {
     if (!root || typeof root.replaceChildren !== 'function') throw new TypeError('Application root is required');
-    let host = null;
-    function loading() {
+    let host = null, shell = null;
+    const verifiedUser = () => {
+        const auth = dependencies.store?.getState().auth;
+        return auth?.status === 'authenticated' ? auth.user.id : null;
+    };
+    function destroyShell() { shell?.dispose(); shell = null; }
+    function keepShell(route) {
+        return Boolean(shell && route?.meta?.requiresAuth && verifiedUser() && verifiedUser() === shell.userId);
+    }
+    function loading({ route } = {}) {
         host = null;
         root.setAttribute('aria-busy', 'true');
-        root.replaceChildren(el('main', { className: 'cf-route-loading' }, createSpinner({ label: 'Loading page…' })));
+        const pending = el('div', { className: 'cf-route-loading' }, createSpinner({ label: 'Loading page…' }));
+        if (keepShell(route)) shell.setContent(pending, route);
+        else { destroyShell(); root.replaceChildren(pending); }
     }
-    function page() {
+    function page(context) {
         root.removeAttribute('aria-busy');
-        // Dedicated host prevents detached, outdated asynchronous pages from writing to the next page.
-        host = el('div', { className: 'cf-route-host', attrs: { tabindex: '-1' } });
-        root.replaceChildren(host);
+        const protectedRoute = context?.route?.meta?.requiresAuth;
+        if (protectedRoute && !verifiedUser()) throw new Error('Verified user required for protected layout');
+        // Dedicated hosts prevent detached asynchronous pages from modifying a later page.
+        host = el(protectedRoute ? 'main' : 'div', { className: 'cf-route-host', attrs: { tabindex: '-1', ...(protectedRoute ? { id: 'cf-page-main' } : {}) } });
+        if (protectedRoute) {
+            if (!keepShell(context.route)) {
+                destroyShell();
+                shell = createAppShell({ ...dependencies, navigate: context.navigate });
+                root.replaceChildren(shell.element);
+            }
+            shell.setContent(host, context.route);
+        } else {
+            destroyShell();
+            root.replaceChildren(host);
+        }
         return host;
     }
     function error(details) {
         root.removeAttribute('aria-busy');
+        destroyShell();
         host = createRouteError(details);
         host.tabIndex = -1;
         root.replaceChildren(host);
@@ -29,9 +53,8 @@ export function createAppView(root) {
         if (!heading.hasAttribute('tabindex')) heading.tabIndex = -1;
         heading.focus({ preventScroll: true });
     }
-    return Object.freeze({
-        loading, page, error, finish,
+    return Object.freeze({ loading, page, error, finish,
         errorTitle: status => errorTitle(status) + ' | CampaignFlow',
-        clear: () => { host = null; root.removeAttribute('aria-busy'); root.replaceChildren(); }
+        clear: () => { destroyShell(); host = null; root.removeAttribute('aria-busy'); root.replaceChildren(); }
     });
 }
