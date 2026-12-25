@@ -1,0 +1,20 @@
+.cf-task-page,.cf-task-results,.cf-task-form,.cf-task-card,.cf-task-panel-content,.cf-task-reference {min-width:0}
+.cf-task-results,.cf-task-form,.cf-task-card,.cf-task-panel-content,.cf-task-reference,.cf-task-comments {display:grid;gap:var(--cf-space-3)}
+.cf-task-inline-form {display:flex;align-items:flex-end;gap:var(--cf-space-3);flex-wrap:wrap}
+.cf-task-inline-form>.cf-field {flex:1;min-width:min(100%,14rem)}
+.cf-task-pager,.cf-task-header,.cf-task-comment-header {display:flex;justify-content:space-between;align-items:center;gap:var(--cf-space-2);flex-wrap:wrap}
+.cf-task-form-card {width:min(100%,54rem)}
+.cf-task-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--cf-space-3);align-items:start}
+.cf-task-reference {padding:var(--cf-space-3);border:1px solid var(--cf-border-subtle);border-radius:var(--cf-radius-md)}
+.cf-task-reference .cf-button {min-height:2rem;font-size:var(--cf-font-xs)}
+.cf-task-results .cf-table,.cf-task-panel-content .cf-table {min-width:38rem}
+.cf-task-name {display:grid;gap:var(--cf-space-1);min-width:12rem;max-width:22rem;overflow-wrap:anywhere}
+.cf-task-metadata {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr));gap:var(--cf-space-3);margin:0}
+.cf-task-metadata div {display:grid;gap:var(--cf-space-1);padding:var(--cf-space-3);background:var(--cf-background);border-radius:var(--cf-radius-md)}
+.cf-task-metadata dt {font-size:var(--cf-font-xs);color:var(--cf-muted)}
+.cf-task-metadata dd {margin:0;font-weight:var(--cf-weight-semibold);overflow-wrap:anywhere}
+.cf-task-description p,.cf-task-comment-content p {white-space:pre-wrap;overflow-wrap:anywhere}
+.cf-task-comment {display:grid;gap:var(--cf-space-2);border:1px solid var(--cf-border-subtle);padding:var(--cf-space-3);border-radius:var(--cf-radius-md)}
+.cf-task-comment-header {overflow-wrap:anywhere}
+.cf-task-page [aria-live]:empty {display:none}
+@media (max-width:560px){.cf-task-grid{grid-template-columns:1fr}.cf-task-inline-form{align-items:stretch}.cf-task-inline-form>.cf-field{flex-basis:100%}}

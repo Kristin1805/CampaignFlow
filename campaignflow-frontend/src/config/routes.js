@@ -22,6 +22,10 @@ export const routes = [
     { name:'workspace-detail',path:'/organizations/:workspaceId',title:'Agency details',meta:{requiresAuth:true,requiresWorkspace:true,navigation:'organizations'},load:()=>import('../pages/organizations/workspace-detail-page.js') },
     { name:'invitation-accept',path:'/invitations/accept',title:'Accept invitation',meta:{requiresAuth:true,layout:'onboarding'},load:()=>import('../pages/organizations/accept-invitation-page.js') },
     { name:'invitation-intake',path:'/invitations/:token',title:'Invitation',meta:{},load:()=>import('../pages/organizations/invitation-intake-page.js') },
+    { name:'campaign-tasks',path:'/campaigns/:campaignId/tasks',title:'Campaign tasks',meta:{requiresAuth:true,requiresWorkspace:true,navigation:'tasks',guards:['task-view']},load:()=>import('../pages/tasks/campaign-tasks-page.js') },
+    { name:'task-new',path:'/campaigns/:campaignId/tasks/new',title:'New task',meta:{requiresAuth:true,requiresWorkspace:true,navigation:'tasks',guards:['task-view','task-manage']},load:()=>import('../pages/tasks/new-task-page.js') },
+    { name:'task-detail',path:'/campaigns/:campaignId/tasks/:taskId',title:'Task details',meta:{requiresAuth:true,requiresWorkspace:true,navigation:'tasks',guards:['task-view']},load:()=>import('../pages/tasks/task-detail-page.js') },
+    { name:'task-edit',path:'/campaigns/:campaignId/tasks/:taskId/edit',title:'Edit task',meta:{requiresAuth:true,requiresWorkspace:true,navigation:'tasks',guards:['task-view','task-manage']},load:()=>import('../pages/tasks/edit-task-page.js') },
     { name:'campaign-new',path:'/campaigns/new',title:'New campaign',meta:{requiresAuth:true,requiresWorkspace:true,navigation:'campaigns',guards:['campaign-view','campaign-manage']},load:()=>import('../pages/campaigns/new-campaign-page.js') },
     { name:'campaign-detail',path:'/campaigns/:campaignId',title:'Campaign details',meta:{requiresAuth:true,requiresWorkspace:true,navigation:'campaigns',guards:['campaign-view']},load:()=>import('../pages/campaigns/campaign-detail-page.js') },
     { name:'campaign-edit',path:'/campaigns/:campaignId/edit',title:'Edit campaign',meta:{requiresAuth:true,requiresWorkspace:true,navigation:'campaigns',guards:['campaign-view','campaign-manage']},load:()=>import('../pages/campaigns/edit-campaign-page.js') },
@@ -30,7 +34,7 @@ export const routes = [
     { name:'client-edit',path:'/clients/:clientId/edit',title:'Edit client',meta:{requiresAuth:true,requiresWorkspace:true,navigation:'clients',guards:['client-view','client-manage']},load:()=>import('../pages/clients/edit-client-page.js') },
     ...NAV_ITEMS.map(item => ({
         name: item.name, path: item.path, title: item.label,
-        meta: { requiresAuth: true, requiresWorkspace: true, ...(item.name === 'organizations' ? { guards: ['agency-settings'] } : item.name === 'clients' ? { guards: ['client-view'] } : item.name === 'campaigns' ? { guards: ['campaign-view'] } : {}) },
+        meta: { requiresAuth: true, requiresWorkspace: true, ...(item.name === 'organizations' ? { guards: ['agency-settings'] } : item.name === 'clients' ? { guards: ['client-view'] } : item.name === 'campaigns' ? { guards: ['campaign-view'] } : item.name === 'tasks' ? { guards: ['task-view'] } : {}) },
         load: modules[item.name]
     }))
 ];
