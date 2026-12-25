@@ -38,5 +38,5 @@ export function createReferencePicker({access,key,label,emptyLabel,hint,loadPage
     scope.listen(field.control,'change',()=>select(field.control.value));
     const element=el('div',{className:'cf-task-reference'},field.element,el('div',{className:'cf-task-pager'},summary,el('div',{className:'cf-page-actions'},previous,next,retry)),message);
     render();void load(1);
-    return {element,getValue:()=>selected,isVerified:()=>selected===null||verified,setError:field.setError,setDisabled:value=>{locked=Boolean(value);controls();}};
+    return {element,getValue:()=>selected,getSelectedLabel:()=>selectedLabel,isVerified:()=>selected===null||verified,setError:field.setError,setDisabled:value=>{locked=Boolean(value);controls();}};
 }
