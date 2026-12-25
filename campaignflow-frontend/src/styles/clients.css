@@ -1,0 +1,23 @@
+.cf-client-page {min-width:0}
+.cf-client-filters {display:grid;grid-template-columns:minmax(0,1.8fr) minmax(0,1fr) auto;align-items:end;gap:var(--cf-space-3)}
+.cf-client-filter-actions {display:flex;flex-wrap:wrap;gap:var(--cf-space-2)}
+.cf-client-results,.cf-client-detail-body,.cf-client-form {display:grid;gap:var(--cf-space-4);min-width:0}
+.cf-client-results .cf-table {min-width:36rem}
+.cf-client-cell {display:grid;gap:var(--cf-space-1);min-width:12rem;max-width:29rem}
+.cf-client-name {font-weight:var(--cf-weight-semibold);color:var(--cf-text);text-decoration:none;overflow-wrap:anywhere}
+.cf-client-name:hover {color:var(--cf-primary);text-decoration:underline}
+.cf-client-excerpt {color:var(--cf-muted);font-size:var(--cf-font-xs);overflow-wrap:anywhere}
+.cf-client-pager {display:flex;flex-wrap:wrap;justify-content:flex-end;gap:var(--cf-space-2)}
+.cf-client-form-card {width:min(100%,45rem)}
+.cf-client-form textarea {resize:vertical;min-height:8rem}
+.cf-client-overview-heading {display:flex;align-items:center;justify-content:space-between;gap:var(--cf-space-3);flex-wrap:wrap}
+.cf-client-description {display:grid;gap:var(--cf-space-2)}
+.cf-client-description h3 {font-size:var(--cf-font-sm);font-weight:var(--cf-weight-semibold)}
+.cf-client-notes {white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
+.cf-client-metadata {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,11rem),1fr));gap:var(--cf-space-3);margin:0}
+.cf-client-metadata div {display:grid;gap:var(--cf-space-1);padding:var(--cf-space-3);background:var(--cf-background);border-radius:var(--cf-radius-md)}
+.cf-client-metadata dt {font-size:var(--cf-font-xs);color:var(--cf-muted)}
+.cf-client-metadata dd {margin:0;font-weight:var(--cf-weight-semibold);overflow-wrap:anywhere}
+.cf-client-page [aria-live]:empty {display:none}
+@media(max-width:850px){.cf-client-filters{grid-template-columns:1fr 1fr}.cf-client-filter-actions{grid-column:1/-1}}
+@media(max-width:520px){.cf-client-filters{grid-template-columns:1fr}.cf-client-filter-actions{grid-column:auto}.cf-client-filter-actions .cf-button{flex:1}.cf-client-pager{justify-content:space-between}}
