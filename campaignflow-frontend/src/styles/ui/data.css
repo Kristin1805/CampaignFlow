@@ -1,0 +1,20 @@
+.cf-table-region { max-width: 100%; overflow-x: auto; border: 1px solid var(--cf-border-subtle); border-radius: var(--cf-radius-md); }
+.cf-table { width: 100%; border-collapse: collapse; text-align: left; font-size: var(--cf-font-sm); }
+.cf-table :where(th, td) { border-bottom: 1px solid var(--cf-border-subtle); padding: var(--cf-space-3) var(--cf-space-4); overflow-wrap: anywhere; }
+.cf-table thead th { background: var(--cf-background); font-weight: var(--cf-weight-semibold); color: var(--cf-muted); white-space: nowrap; }
+.cf-table tbody th { font-weight: var(--cf-weight-medium); }
+.cf-table tbody tr:last-child :where(th,td) { border-bottom: 0; }
+.cf-table tbody tr:hover { background: var(--cf-background); }
+.cf-table__sort { display: inline-flex; gap: var(--cf-space-2); align-items: center; border: 0; background: transparent; color: inherit; font: inherit; font-weight: inherit; cursor: pointer; padding: .25rem 0; }
+.cf-table__empty { text-align: center; color: var(--cf-muted); }
+.cf-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: var(--cf-space-2); }
+.cf-pagination .cf-button { min-width: var(--cf-control-height); padding-inline: var(--cf-space-3); }
+.cf-pagination > span { color: var(--cf-muted); }
+.cf-breadcrumbs__list { display: flex; align-items: center; flex-wrap: wrap; list-style: none; gap: var(--cf-space-2); padding: 0; margin: 0; color: var(--cf-muted); font-size: var(--cf-font-sm); }
+.cf-breadcrumbs__list li + li::before { content: '/'; margin-right: var(--cf-space-2); color: var(--cf-muted); }
+.cf-breadcrumbs [aria-current="page"] { color: var(--cf-text); font-weight: var(--cf-weight-semibold); }
+.cf-tabs { min-width: 0; }
+.cf-tabs__list { display: flex; gap: var(--cf-space-2); border-bottom: 1px solid var(--cf-border-subtle); overflow-x: auto; padding: 4px; }
+.cf-tabs__tab { border: 0; background: transparent; flex-shrink: 0; color: var(--cf-muted); min-height: var(--cf-control-height); padding: var(--cf-space-2) var(--cf-space-4); border-bottom: 2px solid transparent; font-weight: var(--cf-weight-semibold); cursor: pointer; }
+.cf-tabs__tab[aria-selected="true"] { border-color: var(--cf-primary); color: var(--cf-primary); background: var(--cf-primary-soft); border-radius: var(--cf-radius-sm) var(--cf-radius-sm) 0 0; }
+.cf-tabs__panel { padding: var(--cf-space-4) var(--cf-space-2); }
