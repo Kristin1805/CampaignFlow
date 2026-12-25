@@ -1,22 +1,13 @@
-import {renderDashboardPage} from "../pages/dashboard/dashboard-page.js";
-import {renderNotFoundPage} from "../pages/not-found/not-found-page.js";
-import {renderCampaignsPage} from "../pages/campaigns/campaigns-page.js";
-import {renderSidebar} from "../components/navigation/sidebar.js";
+import { legacyPage } from '../core/legacy-page.js';
 
-export const routes = {
-    '/' : renderDashboardPage,
-    '/campaigns': renderCampaignsPage
-};
-
-export function renderCurrentPage() {
-    const path = window.location.pathname
-    const pageFunction = routes[path] ?? renderNotFoundPage
-    document.querySelector('#app').innerHTML = renderSidebar() + pageFunction();
-
+async function loadLegacy(importPage, exportName) {
+    const [page, sidebar] = await Promise.all([importPage(), import('../components/navigation/sidebar.js')]);
+    return legacyPage(page[exportName], sidebar.renderSidebar);
 }
 
-export function navigateTo(path){
-    history.pushState(null, '', path);
-    renderCurrentPage();
-}
-
+export const routes = [
+    { name: 'login', path: '/login', title: 'Sign in', meta: { guards: ['guest'] }, load: () => import('../pages/auth/login-page.js') },
+    { name: 'register', path: '/register', title: 'Create account', meta: { guards: ['guest'] }, load: () => import('../pages/auth/register-page.js') },
+    { name: 'dashboard', path: '/', title: 'Dashboard', meta: { requiresAuth: true }, load: () => loadLegacy(() => import('../pages/dashboard/dashboard-page.js'), 'renderDashboardPage') },
+    { name: 'campaigns', path: '/campaigns', title: 'Campaigns', meta: { requiresAuth: true }, load: () => loadLegacy(() => import('../pages/campaigns/campaigns-page.js'), 'renderCampaignsPage') }
+];
