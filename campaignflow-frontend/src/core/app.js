@@ -12,6 +12,7 @@ import { createAuthController } from '../auth/auth-controller.js';
 import { createSessionMonitor } from '../auth/session-monitor.js';
 import { authenticationGuard } from '../guards/auth-guard.js';
 import { agencyGuard, agencySetupGuard, agencyChooserGuard, agencySettingsGuard } from '../guards/agency-guard.js';
+import { clientViewGuard, clientManageGuard } from '../guards/client-guard.js';
 import { guestGuard } from '../guards/guest-guard.js';
 import { clearInvitationToken } from '../workspace/invitation-token.js';
 import { workspaceApi } from '../services/workspaces.js';
@@ -41,6 +42,8 @@ export function createApp({ root = document.querySelector('#app'), routeDefiniti
     router.registerGuard('agency-setup', agencySetupGuard);
     router.registerGuard('agency-chooser', agencyChooserGuard);
     router.registerGuard('agency-settings', agencySettingsGuard);
+    router.registerGuard('client-view', clientViewGuard);
+    router.registerGuard('client-manage', clientManageGuard);
     monitor = createSessionMonitor({ auth });
 
     function start() {
