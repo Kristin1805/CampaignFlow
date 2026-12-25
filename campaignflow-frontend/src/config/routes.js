@@ -16,9 +16,15 @@ const modules = {
 export const routes = [
     { name: 'login', path: '/login', title: 'Sign in', meta: { guards: ['guest'] }, load: () => import('../pages/auth/login-page.js') },
     { name: 'register', path: '/register', title: 'Create account', meta: { guards: ['guest'] }, load: () => import('../pages/auth/register-page.js') },
+    { name:'agency-setup',path:'/agency/setup',title:'Set up your agency',meta:{requiresAuth:true,layout:'onboarding',guards:['agency-setup']},load:()=>import('../pages/organizations/new-workspace-page.js') },
+    { name:'agency-select',path:'/agency/select',title:'Choose your agency',meta:{requiresAuth:true,layout:'onboarding',guards:['agency-chooser']},load:()=>import('../pages/agency/select-agency-page.js') },
+    { name:'workspace-new',path:'/organizations/new',title:'Set up your agency',meta:{requiresAuth:true,layout:'onboarding',guards:['agency-setup']},load:()=>import('../pages/organizations/new-workspace-page.js') },
+    { name:'workspace-detail',path:'/organizations/:workspaceId',title:'Agency details',meta:{requiresAuth:true,requiresWorkspace:true,navigation:'organizations'},load:()=>import('../pages/organizations/workspace-detail-page.js') },
+    { name:'invitation-accept',path:'/invitations/accept',title:'Accept invitation',meta:{requiresAuth:true,layout:'onboarding'},load:()=>import('../pages/organizations/accept-invitation-page.js') },
+    { name:'invitation-intake',path:'/invitations/:token',title:'Invitation',meta:{},load:()=>import('../pages/organizations/invitation-intake-page.js') },
     ...NAV_ITEMS.map(item => ({
         name: item.name, path: item.path, title: item.label,
-        meta: { requiresAuth: true },
+        meta: { requiresAuth: true, requiresWorkspace: true, ...(item.name === 'organizations' ? { guards: ['agency-settings'] } : {}) },
         load: modules[item.name]
     }))
 ];

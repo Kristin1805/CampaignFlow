@@ -7,8 +7,16 @@ import './styles/ui.css';
 import './styles/routing.css';
 import './styles/auth.css';
 import './styles/app-shell.css';
+import './styles/organizations.css';
+import './styles/agency.css';
+import { scrubInvitationLocation } from './workspace/invitation-token.js';
 import { createApp } from './core/app.js';
 
+// Scrub the email token before auth redirects; production should also set Referrer-Policy on index.html.
+scrubInvitationLocation(window.location, window.history);
+let referrer = document.querySelector('meta[name="referrer"]');
+if (!referrer) { referrer=document.createElement('meta'); referrer.name='referrer'; document.head.prepend(referrer); }
+referrer.content='no-referrer';
 document.documentElement.classList.add('cf-ui');
 export const app = createApp();
 void app.start();

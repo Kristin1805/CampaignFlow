@@ -65,8 +65,8 @@ export function createAppShell({ store, preferences, auth, workspace, navigate }
     applyCollapse(preferences.get().sidebarCollapsed);
     scope.listen(collapseButton, 'click', () => applyCollapse(preferences.update({ sidebarCollapsed: !preferences.get().sidebarCollapsed }).sidebarCollapsed));
 
-    const popovers = [picker, profile];
-    function closePopovers() { for (const popover of [picker, profile]) popover.close(); }
+    const popovers = [profile];
+    function closePopovers() { for (const popover of [profile]) popover.close(); }
     for (const popover of popovers) {
         scope.listen(popover.element, 'toggle', () => {
             if (popover.element.open) for (const other of popovers) { if (other !== popover) other.close(); }
@@ -92,7 +92,9 @@ export function createAppShell({ store, preferences, auth, workspace, navigate }
         const item = activeNavigation(route);
         sidebar.update(route);
         const title = item?.label || (typeof route?.title === 'string' ? route.title : 'CampaignFlow');
-        const items = route?.name === 'dashboard' ? [{ label: 'Dashboard' }] : [{ label: 'Dashboard', href: '/' }, { label: title }];
+        const items = route?.name === 'dashboard' ? [{ label: 'Dashboard' }] :
+            route?.meta?.navigation && item ? [{label:'Dashboard',href:'/'},{label:item.label,href:item.path},{label:route.title || title}] :
+            [{ label: 'Dashboard', href: '/' }, { label: title }];
         crumb.replaceChildren(createBreadcrumbs({ items }));
     }
     function setContent(node, route) {

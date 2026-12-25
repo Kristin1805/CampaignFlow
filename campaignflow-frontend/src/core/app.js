@@ -11,13 +11,18 @@ import { advanceApiSessionGeneration, subscribeApiUnauthorized } from '../servic
 import { createAuthController } from '../auth/auth-controller.js';
 import { createSessionMonitor } from '../auth/session-monitor.js';
 import { authenticationGuard } from '../guards/auth-guard.js';
+import { agencyGuard, agencySetupGuard, agencyChooserGuard, agencySettingsGuard } from '../guards/agency-guard.js';
 import { guestGuard } from '../guards/guest-guard.js';
+import { clearInvitationToken } from '../workspace/invitation-token.js';
 import { workspaceApi } from '../services/workspaces.js';
 import { createWorkspaceController, INITIAL_WORKSPACE_DIRECTORY } from '../workspace/workspace-controller.js';
 
 export function createApp({ root = document.querySelector('#app'), routeDefinitions = routes, platform, view, onError, authenticationApi = authApi, workspacesApi = workspaceApi } = {}) {
     const store = createStore({ auth: INITIAL_AUTH_STATE, workspace: INITIAL_WORKSPACE_STATE, workspaceDirectory: INITIAL_WORKSPACE_DIRECTORY });
     const preferences = createPreferences();
+    const unsubscribeInvitation = store.subscribe((id, previous) => {
+        if (previous && previous !== id) clearInvitationToken();
+    }, { selector: state => state.auth.status === 'authenticated' ? state.auth.user.id : null });
     let router, monitor, unsubscribe = null;
     let started = false, disposed = false;
     const auth = createAuthController({
@@ -32,6 +37,10 @@ export function createApp({ root = document.querySelector('#app'), routeDefiniti
     router = createRouter({ routes: routeDefinitions, platform: platform || createBrowserPlatform(), view: view || createAppView(root, { store, preferences, auth, workspace }), store, preferences, auth, workspace, onError });
     router.registerGuard('authentication', authenticationGuard);
     router.registerGuard('guest', guestGuard);
+    router.registerGuard('workspace', agencyGuard);
+    router.registerGuard('agency-setup', agencySetupGuard);
+    router.registerGuard('agency-chooser', agencyChooserGuard);
+    router.registerGuard('agency-settings', agencySettingsGuard);
     monitor = createSessionMonitor({ auth });
 
     function start() {
@@ -54,6 +63,8 @@ export function createApp({ root = document.querySelector('#app'), routeDefiniti
         router.stop();
         auth.dispose();
         workspace.dispose();
+        unsubscribeInvitation();
+        clearInvitationToken();
         store.reset();
     }
 

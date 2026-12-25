@@ -11,7 +11,7 @@ export function mount(context) {
         const item = navigationItem(name);
         return el('a', { className: 'cf-quick-link', attrs: { href: item.path } },
             el('span', { className: 'cf-quick-link__icon' }, shellIcon(item.icon)),
-            el('span', { className: 'cf-quick-link__copy' }, el('strong', { text: item.label }), el('span', { text: item.description || 'View campaign workspace.' })),
+            el('span', { className: 'cf-quick-link__copy' }, el('strong', { text: item.label }), el('span', { text: item.description || 'View your campaigns.' })),
             shellIcon('arrow'));
     });
     root.replaceChildren(el('div', { className: 'cf-page' },

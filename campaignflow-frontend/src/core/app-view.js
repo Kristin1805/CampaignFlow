@@ -12,7 +12,7 @@ export function createAppView(root, dependencies = {}) {
     };
     function destroyShell() { shell?.dispose(); shell = null; }
     function keepShell(route) {
-        return Boolean(shell && route?.meta?.requiresAuth && verifiedUser() && verifiedUser() === shell.userId);
+        return Boolean(shell && route?.meta?.requiresAuth && route?.meta?.layout !== 'onboarding' && verifiedUser() && verifiedUser() === shell.userId);
     }
     function loading({ route } = {}) {
         host = null;
@@ -25,9 +25,10 @@ export function createAppView(root, dependencies = {}) {
         root.removeAttribute('aria-busy');
         const protectedRoute = context?.route?.meta?.requiresAuth;
         if (protectedRoute && !verifiedUser()) throw new Error('Verified user required for protected layout');
+        const inShell = protectedRoute && context.route.meta.layout !== 'onboarding';
         // Dedicated hosts prevent detached asynchronous pages from modifying a later page.
-        host = el(protectedRoute ? 'main' : 'div', { className: 'cf-route-host', attrs: { tabindex: '-1', ...(protectedRoute ? { id: 'cf-page-main' } : {}) } });
-        if (protectedRoute) {
+        host = el(inShell ? 'main' : 'div', { className: 'cf-route-host', attrs: { tabindex: '-1', ...(inShell ? { id: 'cf-page-main' } : {}) } });
+        if (inShell) {
             if (!keepShell(context.route)) {
                 destroyShell();
                 shell = createAppShell({ ...dependencies, navigate: context.navigate });

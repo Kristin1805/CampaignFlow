@@ -2,14 +2,14 @@
 const group = (label, items) => Object.freeze({ label, items: Object.freeze(items.map(Object.freeze)) });
 
 export const NAVIGATION = Object.freeze([
-    group('Workspace', [
+    group('Agency', [
         { name: 'dashboard', path: '/', label: 'Dashboard', icon: 'dashboard' },
         { name: 'campaigns', path: '/campaigns', label: 'Campaigns', icon: 'campaigns' },
         { name: 'tasks', path: '/tasks', label: 'Tasks', icon: 'tasks', description: 'Organize work, deadlines and assignments.' },
         { name: 'calendar', path: '/calendar', label: 'Calendar', icon: 'calendar', description: 'Plan campaign timelines and milestones.' }
     ]),
     group('Manage', [
-        { name: 'organizations', path: '/organizations', label: 'Workspaces', icon: 'workspaces' },
+        { name: 'organizations', path: '/organizations', label: 'Agency settings', icon: 'workspaces' },
         { name: 'clients', path: '/clients', label: 'Clients', icon: 'clients', description: 'Manage client relationships.' },
         { name: 'documents', path: '/documents', label: 'Documents', icon: 'documents', description: 'Organize campaign documents.' },
         { name: 'approvals', path: '/approvals', label: 'Approvals', icon: 'approvals', description: 'Review and approve campaign work.' }
