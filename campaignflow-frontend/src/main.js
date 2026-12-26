@@ -12,6 +12,8 @@ import './styles/agency.css';
 import './styles/clients.css';
 import './styles/campaigns.css';
 import './styles/tasks.css';
+import './styles/documents.css';
+import './styles/document-editor.css';
 import { scrubInvitationLocation } from './workspace/invitation-token.js';
 import { createApp } from './core/app.js';
 

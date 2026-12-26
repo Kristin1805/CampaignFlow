@@ -13,6 +13,7 @@ export function createRouter({ routes, platform, view, store, preferences, auth,
     const before = new Set();
     let subscribed = null;
     let activeScope = null;
+    let leaveGuard = null;
     let current = null;
     let startTask = null;
     let pending = null;
@@ -84,6 +85,7 @@ export function createRouter({ routes, platform, view, store, preferences, auth,
         if (!running) return { status: 'stopped' };
         const scope = createPageScope({ onError: logError });
         const previous = activeScope;
+        leaveGuard = null;
         activeScope = scope;
         current = null;
         previous?.dispose();
@@ -103,7 +105,11 @@ export function createRouter({ routes, platform, view, store, preferences, auth,
                 const routeContext = Object.freeze({
                     route, params, query: new URLSearchParams(url.search), hash: url.hash,
                     url: destination, scope, signal: scope.signal, store, preferences, auth, workspace, resolve,
-                    navigate, link: matcher.path, refresh
+                    navigate, link: matcher.path, refresh,
+                    setBeforeLeave: guard => {
+                        if (typeof guard !== 'function') throw new TypeError('Leave guard must be a function');
+                        if (activeScope === scope && scope.active()) leaveGuard = guard;
+                    }
                 });
                 const decision = await checkGuards(routeContext);
                 if (!scope.active()) return { status: 'stale' };
@@ -155,6 +161,7 @@ export function createRouter({ routes, platform, view, store, preferences, auth,
         const existing = relative(platform.read());
         if (!force && destination === existing && current?.path === destination) return Promise.resolve({ status: 'unchanged' });
         if (!force && destination === existing && pending?.destination === destination && pending.promise) return pending.promise;
+        if (leaveGuard && leaveGuard() === false) return Promise.resolve({ status: 'cancelled' });
         if (destination !== existing) platform.write(destination, { replace });
         return begin(url, { source: replace ? 'replace' : 'push' });
     }
@@ -168,6 +175,11 @@ export function createRouter({ routes, platform, view, store, preferences, auth,
         running = true;
         subscribed = platform.subscribe(event => {
             try {
+                // Preserve a dirty editor when the user cancels Back/Forward.
+                if (event.type === 'pop' && current && leaveGuard && leaveGuard() === false) {
+                    platform.write(current.path, { replace: false });
+                    return;
+                }
                 const task = event.type === 'pop' ? begin(platform.read(), { source: 'pop' }) : navigate(event.url);
                 Promise.resolve(task).catch(logError);
             } catch (error) { logError(error); }
@@ -183,6 +195,7 @@ export function createRouter({ routes, platform, view, store, preferences, auth,
         subscribed = null;
         activeScope?.dispose();
         activeScope = null;
+        leaveGuard = null;
         current = null;
         startTask = null;
         pending = null;

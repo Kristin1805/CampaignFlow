@@ -4,3 +4,8 @@
 @import './ui/feedback.css';
 @import './ui/data.css';
 @import './ui/overlays.css';
+
+/* Shared paginated reference selection (tasks and documents). */
+.cf-reference-picker{min-width:0;display:grid;gap:var(--cf-space-3);padding:var(--cf-space-3);border:1px solid var(--cf-border-subtle);border-radius:var(--cf-radius-md)}
+.cf-reference-picker__pager{display:flex;justify-content:space-between;align-items:center;gap:var(--cf-space-2);flex-wrap:wrap}
+.cf-reference-picker .cf-button{min-height:2rem;font-size:var(--cf-font-xs)}

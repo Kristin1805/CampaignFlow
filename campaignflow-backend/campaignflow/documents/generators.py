@@ -121,6 +121,7 @@ class DocumentGenerator:
 
         value = self.normalize_value(value=definition.get("default", self.get_empty_value(field_type)), field_type=field_type)
         placeholder = definition.get("placeholder")
+        candidate = None
 
         if self.populate_placeholders:
             if placeholder:

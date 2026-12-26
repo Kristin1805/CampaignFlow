@@ -13,7 +13,7 @@ export function mount(context){
     const heading=el('div'),feedback=el('div',{attrs:{'aria-live':'polite'}}),body=el('div',{className:'cf-campaign-detail-body'});
     let busy=false,clientRecord=null;
     root.replaceChildren(el('div',{className:'cf-page cf-campaign-page'},heading,feedback,body));
-    const setHeading=record=>heading.replaceChildren(pageHeading({title:record?.name||'Campaign details',actions:[campaignAction('Back to campaigns',back),record&&campaignAction('View tasks',context.link('campaign-tasks',{params:{campaignId:record.id}})),record&&canManage&&campaignAction('Edit campaign',campaignLink(context,'campaign-edit',id),'primary')]}));
+    const setHeading=record=>heading.replaceChildren(pageHeading({title:record?.name||'Campaign details',actions:[campaignAction('Back to campaigns',back),record&&campaignAction('View tasks',context.link('campaign-tasks',{params:{campaignId:record.id}})),record&&access.role!=='guest'&&campaignAction('View documents',context.link('documents',{query:{campaign_id:record.id}})),record&&canManage&&campaignAction('Edit campaign',campaignLink(context,'campaign-edit',id),'primary')]}));
     function clientValue(record){
         if(!record.client_id)return 'No client';if(!canViewClients)return 'Assigned client';
         const link=el('a',{className:'cf-page-link',text:clientRecord?.id===record.client_id?clientRecord.name:'View client',attrs:{href:context.link('client-detail',{params:{clientId:record.client_id}})}});
