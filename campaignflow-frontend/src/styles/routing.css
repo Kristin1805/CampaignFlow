@@ -1,0 +1,7 @@
+.cf-route-host { min-width: 0; }
+.cf-route-host--legacy { display: contents; }
+.cf-route-host:focus { outline: none; }
+.cf-route-loading, .cf-route-error { min-height: 60vh; display: grid; place-items: center; padding: var(--cf-space-6); }
+.cf-route-error__content { text-align: center; width: min(100%, 30rem); display: grid; justify-items: center; gap: var(--cf-space-4); background: var(--cf-surface); border: 1px solid var(--cf-border-subtle); border-radius: var(--cf-radius-lg); padding: clamp(1.25rem, 5vw, 2.5rem); box-shadow: var(--cf-shadow-sm); }
+.cf-route-error__code { color: var(--cf-primary); font-size: 2rem; font-weight: var(--cf-weight-bold); }
+.cf-route-error__actions { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--cf-space-2); }
