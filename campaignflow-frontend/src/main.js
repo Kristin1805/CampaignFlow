@@ -12,6 +12,7 @@ import './styles/agency.css';
 import './styles/clients.css';
 import './styles/campaigns.css';
 import './styles/tasks.css';
+import './styles/task-attachments.css';
 import './styles/documents.css';
 import './styles/document-editor.css';
 import { scrubInvitationLocation } from './workspace/invitation-token.js';

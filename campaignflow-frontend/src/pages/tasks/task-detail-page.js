@@ -19,8 +19,8 @@ export function mount(context){
         blocked=true;disposeSections();setHeading(null,null);body.replaceChildren(taskCard(createButton({label:'Check current task',variant:'outline',onClick:()=>void load()})));
         feedback.replaceChildren(createAlert({tone:'danger',message}));feedback.scrollIntoView({block:'nearest'});
     }
-    async function mutate({button,confirmation,action,onSuccess}){
-        if(busy||blocked||!access.active())return;
+    async function mutate({button,confirmation,action,onSuccess,onError}){
+        if(busy||blocked||!access.active())return 'busy';
         busy=true;
         try{
             if(confirmation&&!await confirmTask(access,confirmation))return;
@@ -30,7 +30,9 @@ export function mount(context){
             if(!access.active())return;
             await onSuccess?.();
         }catch(error){
-            if(!access.active())return;const info=taskError(error,{mutation:true});
+            if(!access.active())return;
+            if(onError){onError(error);return;}
+            const info=taskError(error,{mutation:true});
             if(info.uncertain||error?.status===403||error?.status===404||(error?.status===400&&info.fields.status))hideActions(info.message);
             else {feedback.replaceChildren(createAlert({tone:'danger',message:info.message}));feedback.scrollIntoView({block:'nearest'});}
         }finally{busy=false;if(access.active()&&button)setButtonLoading(button,false);}
@@ -54,7 +56,7 @@ export function mount(context){
             const hint=task.status==='in_review'?'Review decisions must use the Approval module.':['in_progress','approved'].includes(task.status)?'Approval-related transitions must use the Approval module.':!transitions.length?'No further status transitions are available.':null;
             cards.push(taskCard(el('h2',{text:'Task status'}),select&&el('div',{className:'cf-task-inline-form'},select.element,button),hint&&el('p',{className:'cf-muted',text:hint})));
         }
-        sections=createTaskSections(context,access,task,mutate);cards.push(...sections.elements);
+        sections=createTaskSections(context,access,campaign,task,mutate);cards.push(...sections.elements);
         if(access.canManage){
             const button=createButton({label:'Delete task',variant:'danger',onClick:()=>void mutate({button,confirmation:{title:'Permanently delete task?',message:'This permanently deletes the task and can remove its related records. There is no restore operation. Tasks with pending approvals cannot be deleted.',confirmLabel:'Delete task',danger:true},action:signal=>taskApi.delete(workspaceId,taskId,{signal}),onSuccess:()=>context.navigate(back,{replace:true})})});
             cards.push(taskCard(el('h2',{text:'Delete task'}),el('p',{className:'cf-muted',text:'Use Cancelled status instead if you need to keep the task and its history.'}),el('div',{className:'cf-page-actions'},button)));

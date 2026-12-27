@@ -5,6 +5,7 @@ import { campaignTimestampLabel } from '../../utils/campaign-data.js';
 import { taskApi } from '../../services/tasks.js';
 import { TASK_PAGE_SIZE,taskStatusLabel,canModifyComment,commentPayload,normalizeHours } from '../../utils/task-data.js';
 import { createReferencePicker } from './reference-picker.js';
+import { buildAttachments } from './task-attachments.js';
 import { taskCard,taskLink,taskAnchor,taskPager,localPage,renderLoading,renderFailure } from './task-ui.js';
 
 const actorLabel=(id,userId)=>id===userId?'You':'User · '+id;
@@ -113,8 +114,8 @@ function buildDependencies(context,access,task,mutate){
         });}catch(error){if(access.active())renderFailure(host,error,()=>load(host));}
     }return lazyPanel('Dependencies',load);
 }
-export function createTaskSections(context,parent,task,mutate){
+export function createTaskSections(context,parent,campaign,task,mutate){
     const scope=createPageScope(),untrack=parent.scope.onCleanup(()=>scope.dispose());
     const access={...parent,scope,active:()=>scope.active()&&parent.active()};
-    return {elements:[buildDependencies(context,access,task,mutate),buildComments(access,task,mutate),buildHistory(access,task),buildActivity(access,task)],dispose:()=>{untrack();scope.dispose();}};
+    return {elements:[buildAttachments(access,campaign,task,mutate),buildDependencies(context,access,task,mutate),buildComments(access,task,mutate),buildHistory(access,task),buildActivity(access,task)],dispose:()=>{untrack();scope.dispose();}};
 }
