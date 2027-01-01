@@ -1,0 +1,37 @@
+.cf-button { display: inline-flex; min-height: var(--cf-control-height); align-items: center; justify-content: center; gap: var(--cf-space-2); border: 1px solid transparent; border-radius: var(--cf-radius-md); padding: var(--cf-space-2) var(--cf-space-4); cursor: pointer; font-size: var(--cf-font-sm); font-weight: var(--cf-weight-semibold); line-height: 1.25; text-decoration: none; transition: background var(--cf-transition), border-color var(--cf-transition); white-space: normal; }
+.cf-button--primary { background: var(--cf-primary); color: white; }
+.cf-button--primary:hover:not(:disabled) { background: var(--cf-primary-hover); }
+.cf-button--primary:active:not(:disabled) { background: var(--cf-primary-active); }
+.cf-button--secondary { background: var(--cf-secondary); color: var(--cf-text); }
+.cf-button--secondary:hover:not(:disabled), .cf-button--secondary:active:not(:disabled) { background: var(--cf-secondary-hover); }
+.cf-button--outline { background: var(--cf-surface); color: var(--cf-text); border-color: var(--cf-border); }
+.cf-button--outline:hover:not(:disabled), .cf-button--outline:active:not(:disabled) { background: var(--cf-background); border-color: var(--cf-primary); }
+.cf-button--danger { background: var(--cf-danger); color: white; }
+.cf-button--danger:hover:not(:disabled), .cf-button--danger:active:not(:disabled) { background: var(--cf-danger-hover); }
+.cf-button--ghost { background: transparent; color: var(--cf-text); }
+.cf-button--ghost:hover:not(:disabled), .cf-button--ghost:active:not(:disabled) { background: var(--cf-secondary); }
+.cf-button--icon { width: var(--cf-control-height); padding: var(--cf-space-2); flex: 0 0 auto; }
+.cf-button__icon { font-size: 1.2em; line-height: 1; }
+.cf-button:disabled { opacity: .58; cursor: not-allowed; }
+.cf-field { display: grid; gap: var(--cf-space-2); min-width: 0; }
+.cf-field__label { color: var(--cf-text); font-size: var(--cf-font-sm); font-weight: var(--cf-weight-semibold); }
+.cf-input { display: block; width: 100%; min-width: 0; min-height: var(--cf-control-height); border-radius: var(--cf-radius-md); border: 1px solid var(--cf-border); background: var(--cf-surface); padding: var(--cf-space-2) var(--cf-space-3); font: inherit; color: var(--cf-text); }
+.cf-input::placeholder { color: var(--cf-muted); }
+.cf-input:hover:not(:disabled) { border-color: var(--cf-primary); }
+.cf-input:disabled { background: var(--cf-background); color: var(--cf-muted); }
+.cf-input[aria-invalid="true"] { border-color: var(--cf-danger); }
+.cf-ui textarea.cf-input { min-height: 6rem; resize: vertical; }
+.cf-field__hint, .cf-field__error { font-size: var(--cf-font-xs); overflow-wrap: anywhere; }
+.cf-field__hint { color: var(--cf-muted); }
+.cf-field__error { color: var(--cf-danger); font-weight: var(--cf-weight-medium); }
+.cf-check, .cf-switch { display: inline-flex; gap: var(--cf-space-3); align-items: center; min-height: var(--cf-control-height); cursor: pointer; font-size: var(--cf-font-sm); }
+.cf-check__control { width: 1.2rem; height: 1.2rem; margin: 0; accent-color: var(--cf-primary); flex-shrink: 0; }
+.cf-check:has(:disabled), .cf-switch:has(:disabled), .cf-radio-group:disabled { cursor: not-allowed; color: var(--cf-muted); }
+.cf-switch__control { appearance: none; margin: 0; width: 2.6rem; height: 1.5rem; border-radius: var(--cf-radius-full); border: 1px solid var(--cf-border); background: #777a8e; position: relative; flex-shrink: 0; cursor: pointer; transition: background var(--cf-transition); }
+.cf-switch__control::after { content: ''; position: absolute; width: 1rem; height: 1rem; top: .19rem; left: .19rem; background: white; border-radius: 50%; transition: transform var(--cf-transition); }
+.cf-switch__control:checked { background: var(--cf-primary); border-color: var(--cf-primary); }
+.cf-switch__control:checked::after { transform: translateX(1.05rem); }
+.cf-switch__control:disabled { opacity: .55; cursor: not-allowed; }
+.cf-radio-group { border: 0; padding: 0; margin: 0; min-width: 0; display: flex; flex-wrap: wrap; gap: var(--cf-space-2) var(--cf-space-5); }
+.cf-radio-group legend { margin-bottom: var(--cf-space-1); }
+@media (forced-colors: active) { .cf-switch__control { appearance: auto; width: 1.2rem; height: 1.2rem; } .cf-switch__control::after { display: none; } }
